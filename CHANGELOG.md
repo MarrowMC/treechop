@@ -2,6 +2,22 @@
 
 All notable changes to this unofficial Marrow port of HT's TreeChop are recorded here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- Enables automatic bundling of Marrow's 320 conventional `c:*` tags and bumps the minimum SDK requirement to `^0.3.8` for Marrow `v0.3.9` compatibility.
+- Retains `c:huge_mushrooms`, `c:mushroom_caps`, and `c:mushroom_stems` alongside the seeded tag pack because none of the three are in Marrow's default 320-tag set.
+
+### Compatibility & Packaging
+
+#### Improvements
+
+- Added `include_c_tags: true` to `marrow.blood` so `marrow fuse` bundles Marrow's 320 conventional `c:*` tags automatically without extra CLI flags.
+- Bumped `version` to `0.0.2` and `sdk` to `^0.3.8` in `marrow.blood`.
+- Audited all `data/c/` block tags and `#c:*` references against Marrow's seeded `c:*` tag set; kept `data/c/tags/block/{huge_mushrooms,mushroom_caps,mushroom_stems}.json` with zero redundant duplicates.
+- Verified zero `MeshInstance.light_mat` usage and passed `marrow fuzz` conservation checks across both `0.05` and `0.25` fault rates.
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights

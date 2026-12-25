@@ -5,7 +5,7 @@
 - **Upstream:** `https://github.com/hammertater/treechop` (MIT, `Copyright (c) 2020 hammertater`)
 - **Pinned upstream ref:** branch `1.21.4`, version `0.19.4` (plus `ja_jp` and mono chop sounds), commit `c4b3ea4076a1eec89b6b38aeeed2223843515c0e`
 - **Target Minecraft:** `26.4.1` (standalone vanilla, JDK 25 FFM, `com.marrow.mc264`)
-- **Verified Marrow snapshot:** `snap-58fc9a0b` (`marrow 0.3.7` + post-`v0.3.7` through `#642`, `SDK_SCHEMA_HASH = 0x75E47FD5CE045EB3`, `ABI_SCHEMA_HASH = 0x85489C13272F9C82`)
+- **Verified Marrow snapshot:** `snap-40b25370` (`marrow 0.3.8` / `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
 - **Overall status:** **`100%` (`0` `todo`, `0` `blocked`, `0` stubs)**
 
 Note on upstream `0.19.4` vs older `0.18.x`: upstream `0.19.2` intentionally removed the separate `felling` toggle, `toggle_felling` keybind, `felling_options` UI row, and `SneakBehavior.INVERT_FELLING` (leaving only unused legacy keys in `lang/*.json`, which are preserved verbatim). All counts below match the exact pinned `0.19.4` source.
