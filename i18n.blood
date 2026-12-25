@@ -1,0 +1,110 @@
+namespace treechop
+
+// Localization lookup backed by `marrow.Assets.localize` with complete `en_us`
+// fallbacks so zero raw translation keys ever appear in-game.
+
+priv const I18N_BUF_BYTES: u64 = 512u64
+
+/// Resolves `key` through `marrow.Assets.localize`, returning `fallback` when absent or invalid UTF-8.
+pub fn tr(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 512] = [0u8; 512]
+    let total: u32 = marrow.Assets.localize(marrow.channel_hash(key), mut buf)
+    if total == 0u32 || total.to_u64() > I18N_BUF_BYTES {
+        return fallback.clone()
+    }
+    let n: u64 = total.to_u64()
+    try {
+        std.text.from_utf8_slice(buf[0u64..n])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+/// Substitutes the first `%s` marker in `template` with `arg0` (UTF-8 safe).
+pub fn format_one_s(template: str, arg0: str) -> str {
+    let raw: [u8] = template
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + arg0.len())
+    let i: u64 = 0u64
+    let done: bool = false
+    while i < n {
+        if !done && raw[i] == 37u8 && i + 1u64 < n && raw[i + 1u64] == 115u8 {
+            out.push_str(arg0)
+            done = true
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => template.clone(),
+    }
+}
+
+/// Substitutes the first two `%d` markers in `template` with `a` and `b` (UTF-8 safe).
+pub fn format_two_d(template: str, a: i32, b: i32) -> str {
+    let raw: [u8] = template
+    let n: u64 = raw.len()
+    let sa: str = "$a"
+    let sb: str = "$b"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + sa.len() + sb.len())
+    let i: u64 = 0u64
+    let used: u8 = 0u8
+    while i < n {
+        if used < 2u8 && raw[i] == 37u8 && i + 1u64 < n && raw[i + 1u64] == 100u8 {
+            if used == 0u8 { out.push_str(sa) } else { out.push_str(sb) }
+            used += 1u8
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => template.clone(),
+    }
+}
+
+/// Returns the localized display name for `setting.value` (matching upstream `SettingsField.getValueName`).
+pub fn tr_setting_value(setting: Setting) -> str needs { marrow.Assets } {
+    match setting.field {
+        .SneakBehavior => {
+            if setting.value == 1u8 {
+                tr("treechop.sneak_behavior.invert_chopping", "INVERT CHOPPING")
+            } else {
+                tr("treechop.sneak_behavior.none", "NONE")
+            }
+        },
+        _ => {
+            if setting.value == 1u8 {
+                tr("treechop.gui.big_on", "ON")
+            } else {
+                tr("treechop.gui.big_off", "OFF")
+            }
+        },
+    }
+}
+
+/// Formats the upstream `TreeChop.showText` feedback message for a `ConfirmedSetting`.
+///
+/// Returns `.None` for `ConfirmEvent.Silent`.
+pub fn format_confirm_feedback(cs: ConfirmedSetting) -> Option<str> needs { marrow.Assets } {
+    if cs.event == .Silent {
+        return .None
+    }
+    let fname: str = tr(field_lang_key(cs.setting.field), field_en_fallback(cs.setting.field))
+    let vname: str = tr_setting_value(cs.setting)
+    match cs.event {
+        .Accept => .Some("§7[$MOD_NAME] §f$fname $vname"),
+        .Deny => {
+            let why: str = tr("treechop.setting.missing_permissions", "you do not have permission to change this setting")
+            .Some("§7[$MOD_NAME] §f$fname $vname §c($why)")
+        },
+        .Silent => .None,
+    }
+}

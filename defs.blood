@@ -1,0 +1,209 @@
+namespace treechop
+
+// Declarative `MCNT` content registration harvested by `marrow fuse --compile`
+// via `register_content(mut pack: content.ContentPackBuilder)`.
+//
+// Registers:
+// - `treechop:chops` (`PROP_INT`, `1..=7`, 3 bits) and `treechop:shape` (`PROP_ENUM`, 56 values, 6 bits)
+// - `treechop:chopped_log` (no `BlockItem`, matching upstream; waterloggable, cutout, piston-immovable,
+//   hardness/blast resistance 2.0, `TOOL_AXE`, `MapColor.WOOD` `0xFF8F7748`)
+// - All 392 exact `MSH2` per-state boxes across `OUTLINE`, `COLLISION`, and `RAYCAST` (plus default)
+// - `treechop:chop_wood` sound event (subtitle `treechop.subtitles.block_chopped`)
+// - 3 `TBL_KEYBIND` entries (`toggle_chopping`, `cycle_sneak_behavior`, `open_settings_overlay`)
+//
+// Note: `BlockSound.Wood` (`SoundType.WOOD`) was merged in Marrow PR #495 after snapshot `8a9777f1`
+// and will be attached via `set_block_sound` on the next runtime snapshot (`TC-GAP-05`).
+
+/// `treechop:chopped_log` hardness matching upstream `strength(2.0F)`.
+pub const CHOPPED_LOG_HARDNESS: f32 = 2.0f32
+/// `treechop:chopped_log` blast resistance matching upstream `strength(2.0F)`.
+pub const CHOPPED_LOG_BLAST_RES: f32 = 2.0f32
+/// Vanilla `MapColor.WOOD` (`#8F7748`) in canonical `0xAARRGGBB` format.
+pub const CHOPPED_LOG_MAP_COLOR: u32 = 0xFF8F_7748u32
+
+priv fn make_chopped_log_def() -> content.BlockDef {
+    // Intentionally omits `BLK_TICKLESS` so `Mc264Adapter.buildBlockProperties` sets
+    // `PushReaction.IMMOVEABLE`, matching upstream `EntityBlock` (pistons cannot push it).
+    // Intentionally omits `BLK_OPAQUE` and sets `BLK_SUB_BOX_SHAPE` + `RENDER_CUTOUT` so
+    // `noOcclusion()` is applied and adjacent faces are not wrongly culled.
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: CHOPPED_LOG_HARDNESS
+        blast_res: CHOPPED_LOG_BLAST_RES
+        light_level: 0u8
+        min_tool_tier: 0u8
+        tool_kind_mask: content.TOOL_AXE
+        render_layer: content.RENDER_CUTOUT
+        flags: content.BLK_WATERLOGGABLE | content.BLK_SUB_BOX_SHAPE
+        state_bits: content.STATE_WATERLOGGED
+        model_id: 1u32
+        loot_table_id: 0u32
+        map_color: CHOPPED_LOG_MAP_COLOR
+    }
+}
+
+priv fn pixel_box_to_quarter(pb: PixelBox) -> content.QuarterBox {
+    content.QuarterBox.from_pixels(
+        pb.min_x.to_i16(),
+        pb.min_y.to_i16(),
+        pb.min_z.to_i16(),
+        pb.max_x.to_i16(),
+        pb.max_y.to_i16(),
+        pb.max_z.to_i16(),
+    )
+}
+
+priv fn set_shape_all_channels(
+    mut pack: content.ContentPackBuilder,
+    state_key: u16,
+    pb: PixelBox,
+) {
+    let boxes: [content.QuarterBox; 1] = [pixel_box_to_quarter(pb)]
+    let _: bool = pack.set_block_shape_msh2(MOD_ID, BLOCK_CHOPPED_LOG_PATH, state_key, boxes)
+    let _: bool = pack.set_block_shape_msh2_channel(
+        MOD_ID,
+        BLOCK_CHOPPED_LOG_PATH,
+        state_key,
+        content.MSH2_CH_COLLISION,
+        boxes,
+    )
+    let _: bool = pack.set_block_shape_msh2_channel(
+        MOD_ID,
+        BLOCK_CHOPPED_LOG_PATH,
+        state_key,
+        content.MSH2_CH_RAYCAST,
+        boxes,
+    )
+}
+
+priv fn make_keybind_def(default_key: u16, context: u8) -> content.KeybindDef {
+    content.KeybindDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        category_off: 0u32
+        category_len: 0u32
+        default_key
+        mod_mask: 0u16
+        context
+    }
+}
+
+/// Registers all `treechop` block, state-property, shape, sound, and keybind definitions into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // 1. Custom `MBSP` blockstate properties (linked order determines `MSH2` bit layout).
+    pack.add_state_prop(
+        MOD_ID,
+        "chops",
+        "",
+        content.StatePropSpec {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            values_off: 0u32
+            values_len: 0u32
+            kind: content.PROP_INT
+            bit_width: 3u8
+            value_count: 7u16
+            min_val: 1i16
+            default_val: 0u16
+        },
+    )
+    pack.add_state_prop(
+        MOD_ID,
+        "shape",
+        SHAPE_ENUM_VALUES_CSV,
+        content.StatePropSpec {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            values_off: 0u32
+            values_len: 0u32
+            kind: content.PROP_ENUM
+            bit_width: 6u8
+            value_count: 56u16
+            min_val: 0i16
+            default_val: 0u16
+        },
+    )
+
+    // 2. `treechop:chopped_log` (no `BlockItem` registered, matching upstream).
+    let def_pb: PixelBox = shape_bounding_box(SHAPE_PILLAR_Y, 7u8)
+    let def_bounds: content.BlockShapeBox = content.BlockShapeBox {
+        min_x: def_pb.min_x
+        min_y: def_pb.min_y
+        min_z: def_pb.min_z
+        max_x: def_pb.max_x
+        max_y: def_pb.max_y
+        max_z: def_pb.max_z
+    }
+    pack.add_block_with_shape(MOD_ID, BLOCK_CHOPPED_LOG_PATH, make_chopped_log_def(), def_bounds)
+
+    let prop_hashes: [u64; 2] = [
+        content.id_hash(MOD_ID, "chops"),
+        content.id_hash(MOD_ID, "shape"),
+    ]
+    let _: bool = pack.set_block_state_props(MOD_ID, BLOCK_CHOPPED_LOG_PATH, prop_hashes)
+
+    // 3. Exact `MSH2` shapes for default state and all 56 x 7 = 392 `(shape, chops)` states.
+    set_shape_all_channels(mut pack, content.MSH2_STATE_DEFAULT, def_pb)
+    let s: u8 = 0u8
+    while s < SHAPE_COUNT {
+        let c: u8 = CHOPS_PROP_MIN
+        while c <= CHOPS_PROP_MAX {
+            let radius: u8 = SHAPE_MAX_RADIUS - c
+            let pb: PixelBox = shape_bounding_box(s, radius)
+            let sk: u16 = shape_state_key(c, s)
+            set_shape_all_channels(mut pack, sk, pb)
+            c += 1u8
+        }
+        s += 1u8
+    }
+
+    // 4. `treechop:chop_wood` variable-range sound event.
+    pack.add_sound(
+        MOD_ID,
+        SOUND_CHOP_WOOD_PATH,
+        SOUND_CHOP_WOOD_SUBTITLE,
+        content.SoundDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            subtitle_off: 0u32
+            subtitle_len: 0u32
+            volume: 1.0f32
+            pitch: 1.0f32
+            range: 0.0f32
+            flags: 0u32
+        },
+    )
+
+    // 5. Keybinds matching upstream `KeyBindings.registerKeyMappings`.
+    pack.add_keybind(
+        MOD_ID,
+        KEYBIND_TOGGLE_CHOPPING,
+        KEYBIND_CATEGORY,
+        make_keybind_def(0u16, content.KEYCTX_UNIVERSAL),
+    )
+    pack.add_keybind(
+        MOD_ID,
+        KEYBIND_CYCLE_SNEAK,
+        KEYBIND_CATEGORY,
+        make_keybind_def(0u16, content.KEYCTX_UNIVERSAL),
+    )
+    pack.add_keybind(
+        MOD_ID,
+        KEYBIND_OPEN_SETTINGS,
+        KEYBIND_CATEGORY,
+        make_keybind_def(DEFAULT_KEY_OPEN_SETTINGS, content.KEYCTX_UNIVERSAL),
+    )
+}
+
+/// Builds and returns the finalized `MCNT` v1 byte blob for unit-test verification.
+pub fn build_content_defs() -> Vec<u8> {
+    let pack: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut pack)
+    content.ContentPackBuilder.finish(move pack)
+}

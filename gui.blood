@@ -1,0 +1,620 @@
+namespace treechop
+
+// Native Minecraft pixel-art `ClientSettingsScreen` and crosshair
+// `ChopIndicator` HUD matching upstream `0.19.4` and `DESIGN_BIBLE.md`.
+//
+// - Strictly integer-pixel snapped (`kit_vanilla.snap_px` / `snap_rect`),
+//   `radius_px = 0`, zero rounded pills, zero web-style cards.
+// - Zero Mojang-derived GUI textures: uses `kit_vanilla` 9-slice bevels,
+//   one recessed inset list well, chunky beveled `ON`/`OFF` buttons with
+//   a crisp pixel status bar, a clean-room 7x9 pixel padlock when locked
+//   by server `Permissions`, and two chunky beveled page buttons (`1`/`2`).
+// - `ClientUiState` is strictly session-only (never persisted).
+
+/// Preferred logical width of `ClientSettingsScreen` in GUI pixels.
+pub const SETTINGS_PANEL_W: f32 = 276.0f32
+/// Preferred logical height of `ClientSettingsScreen` in GUI pixels.
+pub const SETTINGS_PANEL_H: f32 = 186.0f32
+/// Upstream `ChopIndicator` sprite width and height in GUI pixels.
+pub const INDICATOR_SIZE: f32 = 20.0f32
+/// Maximum ticks to wait for `Ui.gui_screen_id()` to reflect `open_local_screen`.
+pub const OPEN_ACK_TTL_TICKS: u8 = 20u8
+
+/// Widget ID for the settings panel.
+pub const UI_ID_PANEL: str = "treechop.settings.panel"
+/// Widget ID for the recessed list well.
+pub const UI_ID_WELL: str = "treechop.settings.well"
+/// Widget ID for the `Chopping` toggle button.
+pub const UI_ID_TOGGLE_CHOPPING: str = "treechop.settings.chopping"
+/// Widget ID for the `Sneaking inverts chopping` toggle button.
+pub const UI_ID_TOGGLE_SNEAK: str = "treechop.settings.sneak"
+/// Widget ID for the `Trees need leaves` toggle button.
+pub const UI_ID_TOGGLE_LEAVES: str = "treechop.settings.leaves"
+/// Widget ID for the `Chop in creative mode` toggle button.
+pub const UI_ID_TOGGLE_CREATIVE: str = "treechop.settings.creative"
+/// Widget ID for the `Chopping indicator` toggle button.
+pub const UI_ID_TOGGLE_INDICATOR: str = "treechop.settings.indicator"
+/// Widget ID for the `Feedback messages` toggle button.
+pub const UI_ID_TOGGLE_FEEDBACK: str = "treechop.settings.feedback"
+/// Widget ID for the `Tooltips` toggle button.
+pub const UI_ID_TOGGLE_TOOLTIPS: str = "treechop.settings.tooltips"
+/// Widget ID for the page 1 button.
+pub const UI_ID_PAGE_1: str = "treechop.settings.page1"
+/// Widget ID for the page 2 button.
+pub const UI_ID_PAGE_2: str = "treechop.settings.page2"
+/// Widget ID for the `Done` button.
+pub const UI_ID_DONE: str = "treechop.settings.done"
+
+priv const GUI_BACKDROP_RGBA: u32 = 0x0000_0099u32
+priv const GUI_ROW_ALT_RGBA: u32 = 0xFFFF_FF0Au32
+priv const GUI_ROW_HOVER_RGBA: u32 = 0xFFFF_FF14u32
+priv const GUI_ON_BAR_RGBA: u32 = 0x3CB0_43FFu32
+priv const GUI_OFF_BAR_RGBA: u32 = 0x6E6A_5EFFu32
+priv const GUI_LOCK_DARK_RGBA: u32 = 0x1414_16FFu32
+priv const GUI_LOCK_LIGHT_RGBA: u32 = 0xD8D8_DCFFu32
+priv const GUI_LOCK_MID_RGBA: u32 = 0x9E9E_A6FFu32
+priv const GUI_PAGE_ACTIVE_RGBA: u32 = 0xFFFF_FFFFu32
+priv const GUI_PAGE_INACTIVE_RGBA: u32 = 0x3A3D_44FFu32
+priv const GUI_INDICATOR_SHADOW_RGBA: u32 = 0x0000_00B0u32
+priv const GUI_INDICATOR_TINT_RGBA: u32 = 0xFFFF_FFFFu32
+priv const GUI_AXE_HEAD_RGBA: u32 = 0xECEF_F8FFu32
+priv const GUI_AXE_HANDLE_RGBA: u32 = 0xB0B0_BCFFu32
+
+priv const GUI_PAD: f32 = 10.0f32
+priv const GUI_HEADER_H: f32 = 22.0f32
+priv const GUI_WELL_PAD: f32 = 4.0f32
+priv const GUI_ROW_H: f32 = 24.0f32
+priv const GUI_TOGGLE_W: f32 = 52.0f32
+priv const GUI_TOGGLE_H: f32 = 20.0f32
+priv const GUI_PAGE_ROW_H: f32 = 18.0f32
+priv const GUI_PAGE_BTN_W: f32 = 20.0f32
+priv const GUI_FOOTER_H: f32 = 20.0f32
+priv const GUI_GAP: f32 = 6.0f32
+
+/// Session-only client UI state (NEVER persisted to `.msav` or `Save.cfg_set`).
+@derive(Copy, Eq)
+pub struct ClientUiState {
+    /// True while `ClientSettingsScreen` is requested or open.
+    pub open: bool
+    /// True once `Ui.gui_screen_id() == SETTINGS_SCREEN_ID` has been observed.
+    pub seen_open: bool
+    /// Remaining ticks waiting for `open_local_screen` acknowledgment.
+    pub open_ack_ticks: u8
+    /// Active settings page (`0` = page 1, `1` = page 2).
+    pub page: u8
+    /// True when the last rendered HUD frame drew the chopping indicator (for diagnostics/tests).
+    pub last_indicator_visible: bool
+}
+
+/// Creates a closed default `ClientUiState`.
+@budget(max_heap_allocs: 0)
+pub fn ClientUiState.new() -> ClientUiState {
+    ClientUiState {
+        open: false
+        seen_open: false
+        open_ack_ticks: 0u8
+        page: 0u8
+        last_indicator_visible: false
+    }
+}
+
+/// Resets all session-only screen flags (prevents ghost screens on load/shutdown).
+@budget(max_heap_allocs: 0)
+pub fn ui_clear_screen(mut ui: ClientUiState) {
+    ui.open = false
+    ui.seen_open = false
+    ui.open_ack_ticks = 0u8
+    ui.page = 0u8
+    ui.last_indicator_visible = false
+}
+
+/// Action emitted by rendering one frame of `ClientSettingsScreen`.
+@derive(Copy, Eq)
+pub enum SettingsScreenAction {
+    /// No user interaction this frame.
+    None
+    /// Request a synced `SettingsField` change from the server.
+    RequestSetting {
+        /// Requested `(field, value)` pair.
+        pub setting: Setting
+    }
+    /// Toggle client-local `showChoppingIndicators`.
+    ToggleIndicator
+    /// Toggle client-local `showFeedbackMessages`.
+    ToggleFeedback
+    /// Toggle client-local `showTooltips`.
+    ToggleTooltips
+    /// Switch active settings page (`0` or `1`).
+    SetPage {
+        /// Target page index (`0` or `1`).
+        pub page: u8
+    }
+    /// Close `ClientSettingsScreen`.
+    Close
+}
+
+/// Integer-snapped geometry of `ClientSettingsScreen`.
+@derive(Copy)
+pub struct SettingsLayout {
+    /// Outer 9-slice beveled panel.
+    pub panel: marrow.Rect
+    /// Single recessed inset list well.
+    pub well: marrow.Rect
+    /// Up to 4 option row rectangles inside `well`.
+    pub rows: [marrow.Rect; 4]
+    /// Up to 4 right-aligned toggle button rectangles.
+    pub btns: [marrow.Rect; 4]
+    /// Page 1 button rectangle.
+    pub page1: marrow.Rect
+    /// Page 2 button rectangle.
+    pub page2: marrow.Rect
+    /// Centered `Done` button rectangle.
+    pub done: marrow.Rect
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Computes the integer-snapped, viewport-centered `SettingsLayout` for `(raw_vw, raw_vh)` and `row_count` (`1..=4`).
+@budget(max_heap_allocs: 0)
+pub fn compute_settings_layout(raw_vw: f32, raw_vh: f32, row_count: u8) -> SettingsLayout {
+    let vw: f32 = if std.f32.is_finite(raw_vw) && raw_vw > 0.0f32 { std.f32.floor(raw_vw) } else { 320.0f32 }
+    let vh: f32 = if std.f32.is_finite(raw_vh) && raw_vh > 0.0f32 { std.f32.floor(raw_vh) } else { 200.0f32 }
+    let pw: f32 = std.f32.floor(fmax(220.0f32, fmin(SETTINGS_PANEL_W, vw - 16.0f32)))
+    let ph: f32 = std.f32.floor(fmax(168.0f32, fmin(SETTINGS_PANEL_H, vh - 12.0f32)))
+    let px: f32 = std.f32.floor(fmax(0.0f32, (vw - pw) * 0.5f32))
+    let py: f32 = std.f32.floor(fmax(0.0f32, (vh - ph) * 0.5f32))
+
+    let inner_x: f32 = px + GUI_PAD
+    let inner_w: f32 = pw - GUI_PAD * 2.0f32
+
+    let done_y: f32 = py + ph - GUI_PAD - GUI_FOOTER_H
+    let done_w: f32 = std.f32.floor(fmin(200.0f32, inner_w))
+    let done_x: f32 = std.f32.floor(px + (pw - done_w) * 0.5f32)
+
+    let page_y: f32 = done_y - GUI_GAP - GUI_PAGE_ROW_H
+    let page_gap: f32 = 6.0f32
+    let page_total_w: f32 = GUI_PAGE_BTN_W * 2.0f32 + page_gap
+    let page1_x: f32 = std.f32.floor(px + (pw - page_total_w) * 0.5f32)
+    let page2_x: f32 = page1_x + GUI_PAGE_BTN_W + page_gap
+
+    let well_y: f32 = py + GUI_HEADER_H
+    let well_h: f32 = fmax(88.0f32, page_y - GUI_GAP - well_y)
+
+    let rx: f32 = inner_x + GUI_WELL_PAD
+    let rw: f32 = inner_w - GUI_WELL_PAD * 2.0f32
+    let row_h: f32 = std.f32.floor(fmin(GUI_ROW_H, (well_h - GUI_WELL_PAD * 2.0f32) * 0.25f32))
+    let rc: u8 = if row_count == 0u8 { 1u8 } else if row_count > 4u8 { 4u8 } else { row_count }
+    // Vertically center the visible rows inside the well (matching upstream `addBufferRows`).
+    let rows_total_h: f32 = row_h * rc.to_f32()
+    let ry0: f32 = well_y + std.f32.floor((well_h - rows_total_h) * 0.5f32)
+
+    let btn_w: f32 = GUI_TOGGLE_W
+    let btn_h: f32 = std.f32.floor(fmin(GUI_TOGGLE_H, row_h - 2.0f32))
+    let btn_x: f32 = rx + rw - btn_w - 4.0f32
+    let btn_oy: f32 = std.f32.floor((row_h - btn_h) * 0.5f32)
+
+    let r0: marrow.Rect = marrow.rect(rx, ry0, rw, row_h)
+    let r1: marrow.Rect = marrow.rect(rx, ry0 + row_h, rw, row_h)
+    let r2: marrow.Rect = marrow.rect(rx, ry0 + row_h * 2.0f32, rw, row_h)
+    let r3: marrow.Rect = marrow.rect(rx, ry0 + row_h * 3.0f32, rw, row_h)
+
+    let b0: marrow.Rect = marrow.rect(btn_x, r0.y + btn_oy, btn_w, btn_h)
+    let b1: marrow.Rect = marrow.rect(btn_x, r1.y + btn_oy, btn_w, btn_h)
+    let b2: marrow.Rect = marrow.rect(btn_x, r2.y + btn_oy, btn_w, btn_h)
+    let b3: marrow.Rect = marrow.rect(btn_x, r3.y + btn_oy, btn_w, btn_h)
+
+    SettingsLayout {
+        panel: marrow.rect(px, py, pw, ph)
+        well: marrow.rect(inner_x, well_y, inner_w, well_h)
+        rows: [r0, r1, r2, r3]
+        btns: [b0, b1, b2, b3]
+        page1: marrow.rect(page1_x, page_y, GUI_PAGE_BTN_W, GUI_PAGE_ROW_H)
+        page2: marrow.rect(page2_x, page_y, GUI_PAGE_BTN_W, GUI_PAGE_ROW_H)
+        done: marrow.rect(done_x, done_y, done_w, GUI_FOOTER_H)
+    }
+}
+
+/// Computes the integer-snapped 20x20 `ChopIndicator` rectangle relative to the crosshair.
+///
+/// Matches upstream `ChopIndicator.render` (`guiWidth / 2 + xOffset * (mirror ? -1 : 1)`).
+@budget(max_heap_allocs: 0)
+pub fn compute_indicator_rect(
+    raw_vw: f32,
+    raw_vh: f32,
+    x_offset: i32,
+    y_offset: i32,
+    mirror_left_hand: bool,
+) -> marrow.Rect {
+    let vw: f32 = if std.f32.is_finite(raw_vw) && raw_vw > 0.0f32 { std.f32.floor(raw_vw) } else { 0.0f32 }
+    let vh: f32 = if std.f32.is_finite(raw_vh) && raw_vh > 0.0f32 { std.f32.floor(raw_vh) } else { 0.0f32 }
+    let xo: i32 = if mirror_left_hand { -x_offset } else { x_offset }
+    let cx: f32 = std.f32.floor(vw * 0.5f32) + xo.to_f32()
+    let cy: f32 = std.f32.floor(vh * 0.5f32) + y_offset.to_f32()
+    let half: f32 = INDICATOR_SIZE * 0.5f32
+    marrow.rect(std.f32.floor(cx - half), std.f32.floor(cy - half), INDICATOR_SIZE, INDICATOR_SIZE)
+}
+
+priv fn gui_fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    marrow.Ui.surface(
+        kit_vanilla.snap_rect(r),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+}
+
+/// Draws a clean-room 7x9 integer-pixel padlock icon at `(x, y)` for server-locked settings.
+priv fn draw_pixel_padlock(x: f32, y: f32) needs { marrow.Ui } {
+    let px: f32 = std.f32.floor(x)
+    let py: f32 = std.f32.floor(y)
+    // Shackle (top arch)
+    gui_fill(marrow.rect(px + 2.0f32, py, 3.0f32, 1.0f32), GUI_LOCK_LIGHT_RGBA)
+    gui_fill(marrow.rect(px + 1.0f32, py + 1.0f32, 1.0f32, 3.0f32), GUI_LOCK_LIGHT_RGBA)
+    gui_fill(marrow.rect(px + 5.0f32, py + 1.0f32, 1.0f32, 3.0f32), GUI_LOCK_MID_RGBA)
+    // Body outline + fill + keyhole
+    gui_fill(marrow.rect(px, py + 3.0f32, 7.0f32, 6.0f32), GUI_LOCK_DARK_RGBA)
+    gui_fill(marrow.rect(px + 1.0f32, py + 4.0f32, 5.0f32, 4.0f32), GUI_LOCK_LIGHT_RGBA)
+    gui_fill(marrow.rect(px + 1.0f32, py + 7.0f32, 5.0f32, 1.0f32), GUI_LOCK_MID_RGBA)
+    gui_fill(marrow.rect(px + 3.0f32, py + 5.0f32, 1.0f32, 2.0f32), GUI_LOCK_DARK_RGBA)
+}
+
+/// Draws a crisp clean-room fallback 10x10 pixel axe centered in `dst` if `Ui.sprite` is unavailable.
+priv fn draw_fallback_axe(dst: marrow.Rect, mirror: bool) needs { marrow.Ui } {
+    let ox: f32 = std.f32.floor(dst.x + 5.0f32)
+    let oy: f32 = std.f32.floor(dst.y + 5.0f32)
+    let i: i32 = 0i32
+    while i < 7i32 {
+        let hx: f32 = if mirror { ox + (6i32 - i).to_f32() } else { ox + (3i32 + i).to_f32() }
+        let hy: f32 = oy + (3i32 + i).to_f32()
+        gui_fill(marrow.rect(hx + 1.0f32, hy + 1.0f32, 1.0f32, 1.0f32), GUI_INDICATOR_SHADOW_RGBA)
+        gui_fill(marrow.rect(hx, hy, 1.0f32, 1.0f32), GUI_AXE_HANDLE_RGBA)
+        i += 1i32
+    }
+    let bx: f32 = if mirror { ox + 5.0f32 } else { ox + 1.0f32 }
+    gui_fill(marrow.rect(bx + 1.0f32, oy + 1.0f32, 4.0f32, 4.0f32), GUI_INDICATOR_SHADOW_RGBA)
+    gui_fill(marrow.rect(bx, oy, 4.0f32, 3.0f32), GUI_AXE_HEAD_RGBA)
+    gui_fill(marrow.rect(bx + 1.0f32, oy + 3.0f32, 2.0f32, 1.0f32), GUI_AXE_HEAD_RGBA)
+}
+
+/// Renders the 20x20 crosshair `ChopIndicator` at `(x_offset, y_offset)` with zero heap allocations.
+///
+/// Draws a 1 px dark drop shadow underneath for contrast on both bright sky and dark bark
+/// until inverse-color crosshair blending (`TC-GAP-10`) lands in Marrow core.
+pub fn draw_chop_indicator(
+    hashes: CachedHashes,
+    x_offset: i32,
+    y_offset: i32,
+    mirror_left_hand: bool,
+) needs { marrow.Ui } {
+    let (raw_vw, raw_vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(raw_vw) || !std.f32.is_finite(raw_vh) || !(raw_vw > 0.0f32) || !(raw_vh > 0.0f32) {
+        return
+    }
+    let dst: marrow.Rect = compute_indicator_rect(raw_vw, raw_vh, x_offset, y_offset, mirror_left_hand)
+    let shadow: marrow.Rect = marrow.rect(dst.x + 1.0f32, dst.y + 1.0f32, dst.w, dst.h)
+    let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, INDICATOR_SIZE, INDICATOR_SIZE)
+    if marrow.Ui.sprite(hashes.sprite_chop_indicator, src, shadow, GUI_INDICATOR_SHADOW_RGBA) {
+        let _: bool = marrow.Ui.sprite(hashes.sprite_chop_indicator, src, dst, GUI_INDICATOR_TINT_RGBA)
+        return
+    }
+    if marrow.Ui.sprite(hashes.sprite_chop_indicator_path, src, shadow, GUI_INDICATOR_SHADOW_RGBA) {
+        let _: bool = marrow.Ui.sprite(hashes.sprite_chop_indicator_path, src, dst, GUI_INDICATOR_TINT_RGBA)
+        return
+    }
+    draw_fallback_axe(dst, mirror_left_hand)
+}
+
+/// Wraps plain text on ASCII spaces into lines of at most `max_cols` bytes.
+pub fn wrap_tooltip_lines(text: str, max_cols: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if text.is_empty() || max_cols == 0u64 {
+        return out
+    }
+    let words: Vec<str> = text.split(" ")
+    let cur: str = ""
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w: str = words[i]
+        if !w.is_empty() {
+            if cur.is_empty() {
+                cur = w.clone()
+            } else if cur.len() + 1u64 + w.len() <= max_cols {
+                cur.push(" ")
+                cur.push(w)
+            } else {
+                out.push(cur.clone())
+                cur = w.clone()
+            }
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() {
+        out.push(move cur)
+    }
+    out
+}
+
+priv fn draw_toggle_row(
+    th: kit_vanilla.VanillaTheme,
+    row_idx: u64,
+    row_rect: marrow.Rect,
+    btn_rect: marrow.Rect,
+    btn_id: str,
+    lbl_id: str,
+    label: str,
+    is_on: bool,
+    enabled: bool,
+    on_text: str,
+    off_text: str,
+    lh: f32,
+) -> (bool, bool) needs { marrow.Ui } {
+    let hovered: bool = marrow.Ui.hit_test(row_rect)
+    if hovered {
+        gui_fill(row_rect, GUI_ROW_HOVER_RGBA)
+    } else if (row_idx & 1u64) == 1u64 {
+        gui_fill(row_rect, GUI_ROW_ALT_RGBA)
+    }
+    let ty: f32 = kit_vanilla.snap_px(row_rect.y + (row_rect.h - lh) * 0.5f32)
+    kit_vanilla.mc_label_sdk(th, lbl_id, label, row_rect.x + 6.0f32, ty)
+
+    let txt: str = if is_on { on_text } else { off_text }
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, btn_id, txt, enabled, btn_rect)
+    // Crisp 3px vertical pixel indicator strip inside the left edge of the beveled button.
+    let bar_col: u32 = if is_on { GUI_ON_BAR_RGBA } else { GUI_OFF_BAR_RGBA }
+    gui_fill(marrow.rect(btn_rect.x + 3.0f32, btn_rect.y + 4.0f32, 3.0f32, btn_rect.h - 8.0f32), bar_col)
+    if !enabled {
+        draw_pixel_padlock(btn_rect.x - 11.0f32, btn_rect.y + std.f32.floor((btn_rect.h - 9.0f32) * 0.5f32))
+    }
+    (clicked && enabled, hovered)
+}
+
+priv fn make_sneak_tooltip(settings: ChopSettings) -> str needs { marrow.Assets } {
+    match settings.sneak_behavior {
+        .None => tr("treechop.gui.settings.tooltip.sneaking_does_nothing", "Sneaking doesn't affect chopping"),
+        .InvertChopping => {
+            let fname: str = tr(field_lang_key(.Chopping), field_en_fallback(.Chopping))
+            // Truthful polarity (fixes upstream's swapped ternary in `ClientSettingsScreen.getSneakCycleTooltip`):
+            // when chopping is ON, sneaking disables it; when OFF, sneaking enables it.
+            let tmpl: str = if settings.chopping_enabled {
+                tr("treechop.gui.settings.tooltip.sneaking_disables_x", "Sneak to disable %s")
+            } else {
+                tr("treechop.gui.settings.tooltip.sneaking_enables_x", "Sneak to enable %s")
+            }
+            format_one_s(tmpl, fname)
+        },
+    }
+}
+
+/// Renders one frame of the two-page `ClientSettingsScreen` and returns any triggered action.
+pub fn draw_settings_screen(
+    page: u8,
+    is_creative: bool,
+    settings: ChopSettings,
+    perms: Permissions,
+    client_cfg: ClientConfig,
+) -> SettingsScreenAction needs { marrow.Ui, marrow.Assets } {
+    let (raw_vw, raw_vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(raw_vw) || !std.f32.is_finite(raw_vh) || !(raw_vw > 0.0f32) || !(raw_vh > 0.0f32) {
+        return .None
+    }
+    let vw: f32 = std.f32.floor(raw_vw)
+    let vh: f32 = std.f32.floor(raw_vh)
+    let cur_page: u8 = if page == 1u8 { 1u8 } else { 0u8 }
+    let row_count: u8 = if cur_page == 0u8 && !is_creative { 3u8 } else { 4u8 }
+    let lay: SettingsLayout = compute_settings_layout(vw, vh, row_count)
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+
+    // Full-screen dim backdrop + mouse capture so backdrop clicks never reach the 3D world.
+    gui_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), GUI_BACKDROP_RGBA)
+    marrow.Ui.capture_mouse()
+
+    let title_tmpl: str = tr("treechop.gui.settings.title", "%s Settings")
+    let title: str = format_one_s(title_tmpl, MOD_NAME)
+    kit_vanilla.container_panel_sdk(th, UI_ID_PANEL, title, lay.panel)
+    let _inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, UI_ID_WELL, lay.well)
+
+    let on_text: str = tr("treechop.gui.big_on", "ON")
+    let off_text: str = tr("treechop.gui.big_off", "OFF")
+    let lh: f32 = marrow.Ui.line_height(0u8, 1.0f32)
+
+    let action: SettingsScreenAction = .None
+    let tip_title: str = ""
+    let tip_body: str = ""
+    let tip_locked: bool = false
+
+    if cur_page == 0u8 {
+        // Row 0: Chopping
+        let lbl0: str = tr("treechop.gui.settings.label.chopping", "Chopping")
+        let next0: u8 = if settings.chopping_enabled { 0u8 } else { 1u8 }
+        let en0: bool = perms.is_permitted(.Chopping, next0)
+        let (c0, h0): (bool, bool) = draw_toggle_row(
+            th, 0u64, lay.rows[0u64], lay.btns[0u64],
+            UI_ID_TOGGLE_CHOPPING, "treechop.settings.lbl.chopping",
+            lbl0, settings.chopping_enabled, en0, on_text, off_text, lh,
+        )
+        if c0 { action = .RequestSetting { setting: Setting { field: .Chopping, value: next0 } } }
+        if h0 {
+            tip_title = lbl0
+            tip_body = if settings.chopping_enabled {
+                tr("treechop.gui.settings.tooltip.chopping.on", "Chop trees instead of breaking them")
+            } else {
+                tr("treechop.gui.settings.tooltip.chopping.off", "Do not chop trees")
+            }
+            tip_locked = !en0
+        }
+
+        // Row 1: Sneaking inverts chopping
+        let lbl1: str = tr("treechop.gui.settings.label.sneaking_inverts_chopping", "Sneaking inverts chopping")
+        let is_inv: bool = settings.sneak_behavior == .InvertChopping
+        let next_sb: SneakBehavior = sneak_cycle(settings.sneak_behavior)
+        let en1: bool = perms.is_permitted(.SneakBehavior, sneak_to_u8(next_sb))
+        let (c1, h1): (bool, bool) = draw_toggle_row(
+            th, 1u64, lay.rows[1u64], lay.btns[1u64],
+            UI_ID_TOGGLE_SNEAK, "treechop.settings.lbl.sneak",
+            lbl1, is_inv, en1, on_text, off_text, lh,
+        )
+        if c1 { action = .RequestSetting { setting: setting_sneak(next_sb) } }
+        if h1 {
+            tip_title = lbl1
+            tip_body = make_sneak_tooltip(settings)
+            tip_locked = !en1
+        }
+
+        // Row 2: Trees need leaves
+        let lbl2: str = tr("treechop.gui.settings.label.only_chop_trees_with_leaves", "Trees need leaves")
+        let next2: u8 = if settings.trees_must_have_leaves { 0u8 } else { 1u8 }
+        let en2: bool = perms.is_permitted(.TreesMustHaveLeaves, next2)
+        let (c2, h2): (bool, bool) = draw_toggle_row(
+            th, 2u64, lay.rows[2u64], lay.btns[2u64],
+            UI_ID_TOGGLE_LEAVES, "treechop.settings.lbl.leaves",
+            lbl2, settings.trees_must_have_leaves, en2, on_text, off_text, lh,
+        )
+        if c2 { action = .RequestSetting { setting: Setting { field: .TreesMustHaveLeaves, value: next2 } } }
+        if h2 {
+            tip_title = lbl2
+            tip_body = if settings.trees_must_have_leaves {
+                tr("treechop.gui.settings.tooltip.only_chop_trees_with_leaves.on", "Only chop blocks that are connected to leaves")
+            } else {
+                tr("treechop.gui.settings.tooltip.only_chop_trees_with_leaves.off", "Do not require blocks to be connected to leaves")
+            }
+            tip_locked = !en2
+        }
+
+        // Row 3 (Creative only, matching upstream `makePageOne`): Chop in creative mode
+        if is_creative {
+            let lbl3: str = tr("treechop.gui.settings.label.chop_in_creative_mode", "Chop in creative mode")
+            let next3: u8 = if settings.chop_in_creative_mode { 0u8 } else { 1u8 }
+            let en3: bool = perms.is_permitted(.ChopInCreativeMode, next3)
+            let (c3, h3): (bool, bool) = draw_toggle_row(
+                th, 3u64, lay.rows[3u64], lay.btns[3u64],
+                UI_ID_TOGGLE_CREATIVE, "treechop.settings.lbl.creative",
+                lbl3, settings.chop_in_creative_mode, en3, on_text, off_text, lh,
+            )
+            if c3 { action = .RequestSetting { setting: Setting { field: .ChopInCreativeMode, value: next3 } } }
+            if h3 {
+                tip_title = lbl3
+                tip_body = if settings.chop_in_creative_mode {
+                    tr("treechop.gui.settings.tooltip.chop_in_creative_mode.on", "Allow chopping trees in creative mode")
+                } else {
+                    tr("treechop.gui.settings.tooltip.chop_in_creative_mode.off", "Never chop trees in creative mode")
+                }
+                tip_locked = !en3
+            }
+        }
+    } else {
+        // Page 2, Row 0: Chop in creative mode
+        let lbl0: str = tr("treechop.gui.settings.label.chop_in_creative_mode", "Chop in creative mode")
+        let next0: u8 = if settings.chop_in_creative_mode { 0u8 } else { 1u8 }
+        let en0: bool = perms.is_permitted(.ChopInCreativeMode, next0)
+        let (c0, h0): (bool, bool) = draw_toggle_row(
+            th, 0u64, lay.rows[0u64], lay.btns[0u64],
+            UI_ID_TOGGLE_CREATIVE, "treechop.settings.lbl.creative",
+            lbl0, settings.chop_in_creative_mode, en0, on_text, off_text, lh,
+        )
+        if c0 { action = .RequestSetting { setting: Setting { field: .ChopInCreativeMode, value: next0 } } }
+        if h0 {
+            tip_title = lbl0
+            tip_body = if settings.chop_in_creative_mode {
+                tr("treechop.gui.settings.tooltip.chop_in_creative_mode.on", "Allow chopping trees in creative mode")
+            } else {
+                tr("treechop.gui.settings.tooltip.chop_in_creative_mode.off", "Never chop trees in creative mode")
+            }
+            tip_locked = !en0
+        }
+
+        // Page 2, Row 1: Chopping indicator
+        let lbl1: str = tr("treechop.gui.settings.label.chopping_indicator", "Chopping indicator")
+        let (c1, h1): (bool, bool) = draw_toggle_row(
+            th, 1u64, lay.rows[1u64], lay.btns[1u64],
+            UI_ID_TOGGLE_INDICATOR, "treechop.settings.lbl.indicator",
+            lbl1, client_cfg.show_chopping_indicators, true, on_text, off_text, lh,
+        )
+        if c1 { action = .ToggleIndicator }
+        if h1 {
+            tip_title = lbl1
+            tip_body = if client_cfg.show_chopping_indicators {
+                tr("treechop.gui.settings.tooltip.chopping_indicator.on", "Show an on-screen indicator when you are about to chop a block")
+            } else {
+                tr("treechop.gui.settings.tooltip.chopping_indicator.off", "Do not show an on-screen chopping indicator")
+            }
+        }
+
+        // Page 2, Row 2: Feedback messages
+        let lbl2: str = tr("treechop.gui.settings.label.feedback_messages", "Feedback messages")
+        let (c2, h2): (bool, bool) = draw_toggle_row(
+            th, 2u64, lay.rows[2u64], lay.btns[2u64],
+            UI_ID_TOGGLE_FEEDBACK, "treechop.settings.lbl.feedback",
+            lbl2, client_cfg.show_feedback_messages, true, on_text, off_text, lh,
+        )
+        if c2 { action = .ToggleFeedback }
+        if h2 {
+            tip_title = lbl2
+            tip_body = if client_cfg.show_feedback_messages {
+                tr("treechop.gui.settings.tooltip.feedback_messages.on", "Show a chat message when hotkeys are used to change settings")
+            } else {
+                tr("treechop.gui.settings.tooltip.feedback_messages.off", "Do not show a chat message when hotkeys are used to change settings")
+            }
+        }
+
+        // Page 2, Row 3: Tooltips
+        let lbl3: str = tr("treechop.gui.settings.label.tooltips", "Tooltips")
+        let (c3, h3): (bool, bool) = draw_toggle_row(
+            th, 3u64, lay.rows[3u64], lay.btns[3u64],
+            UI_ID_TOGGLE_TOOLTIPS, "treechop.settings.lbl.tooltips",
+            lbl3, client_cfg.show_tooltips, true, on_text, off_text, lh,
+        )
+        if c3 { action = .ToggleTooltips }
+        if h3 {
+            tip_title = lbl3
+            tip_body = tr("treechop.gui.settings.tooltip.tooltips", "Show tooltips")
+        }
+    }
+
+    // Two chunky beveled page buttons (`1` and `2`), matching upstream's 2-page switcher.
+    if kit_vanilla.mc_button_sdk(th, UI_ID_PAGE_1, "1", cur_page != 0u8, lay.page1) && cur_page != 0u8 {
+        action = .SetPage { page: 0u8 }
+    }
+    if kit_vanilla.mc_button_sdk(th, UI_ID_PAGE_2, "2", cur_page != 1u8, lay.page2) && cur_page != 1u8 {
+        action = .SetPage { page: 1u8 }
+    }
+    let p1_bar: u32 = if cur_page == 0u8 { GUI_PAGE_ACTIVE_RGBA } else { GUI_PAGE_INACTIVE_RGBA }
+    let p2_bar: u32 = if cur_page == 1u8 { GUI_PAGE_ACTIVE_RGBA } else { GUI_PAGE_INACTIVE_RGBA }
+    gui_fill(marrow.rect(lay.page1.x + 3.0f32, lay.page1.y + lay.page1.h - 2.0f32, lay.page1.w - 6.0f32, 1.0f32), p1_bar)
+    gui_fill(marrow.rect(lay.page2.x + 3.0f32, lay.page2.y + lay.page2.h - 2.0f32, lay.page2.w - 6.0f32, 1.0f32), p2_bar)
+
+    // Centered `Done` button.
+    let done_lbl: str = tr("gui.done", "Done")
+    if kit_vanilla.mc_button_sdk(th, UI_ID_DONE, done_lbl, true, lay.done) {
+        action = .Close
+    }
+
+    // Optional tooltip (drawn last so it sits above all rows and buttons).
+    if client_cfg.show_tooltips && !tip_body.is_empty() {
+        let lines: Vec<str> = wrap_tooltip_lines(tip_body, 38u64)
+        if tip_locked {
+            let why: str = tr("treechop.setting.missing_permissions", "you do not have permission to change this setting")
+            lines.push("§c($why)")
+        }
+        kit_vanilla.mc_tooltip_sdk("treechop.settings.tip", tip_title, lines.view_of())
+    }
+
+    action
+}

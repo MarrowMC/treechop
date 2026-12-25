@@ -1,0 +1,196 @@
+namespace treechop
+
+// Pure parser for upstream `ServerCommands`:
+//   /treechop chop <x> <y> <z> <chopCount>   (perm_level >= 2, chopCount >= 0)
+//   /treechop fell <x> <y> <z>               (perm_level >= 2)
+//
+// Supports absolute integer coordinates and `~` / `~<int>` relative coordinates
+// when the sender has a block origin (player).
+
+/// Minimum vanilla permission level required for `/treechop` (matches upstream `hasPermission(2)`).
+pub const COMMAND_REQUIRED_PERM: u8 = 2u8
+/// Maximum accepted command text length in bytes.
+pub const COMMAND_MAX_BYTES: u64 = 256u64
+/// Maximum accepted `chopCount` argument for `/treechop chop` (prevents overflow).
+pub const COMMAND_MAX_CHOP_COUNT: i32 = 1_000_000i32
+
+/// One parsed coordinate token (absolute or `~`-relative).
+@derive(Copy, Eq)
+pub struct CoordArg {
+    /// True when prefixed with `~`.
+    pub relative: bool
+    /// Signed integer value or offset.
+    pub value: i32
+}
+
+/// Parsed `/treechop` command.
+@derive(Copy, Eq)
+pub enum TreeChopCommand {
+    /// Command belongs to vanilla or another mod.
+    NotOurs
+    /// `/treechop chop <x> <y> <z> <chopCount>`.
+    Chop {
+        /// Target X coordinate.
+        pub x: CoordArg
+        /// Target Y coordinate.
+        pub y: CoordArg
+        /// Target Z coordinate.
+        pub z: CoordArg
+        /// Non-negative chop count.
+        pub count: i32
+    }
+    /// `/treechop fell <x> <y> <z>`.
+    Fell {
+        /// Target X coordinate.
+        pub x: CoordArg
+        /// Target Y coordinate.
+        pub y: CoordArg
+        /// Target Z coordinate.
+        pub z: CoordArg
+    }
+    /// Starts with `treechop` but has invalid subcommand or arguments.
+    Invalid
+}
+
+/// Returns the required permission level for a parsed `TreeChopCommand`.
+@budget(max_heap_allocs: 0)
+pub fn command_required_perm(cmd: TreeChopCommand) -> u8 {
+    match cmd {
+        .NotOurs => 0u8,
+        _ => COMMAND_REQUIRED_PERM,
+    }
+}
+
+priv fn parse_coord_arg(tok: str) -> Option<CoordArg> {
+    if tok.is_empty() || tok.len() > 16u64 {
+        return .None
+    }
+    if tok.byte(0u64) == 126u8 {
+        if tok.len() == 1u64 {
+            return .Some(CoordArg { relative: true, value: 0i32 })
+        }
+        let rest: str = tok[1u64..tok.len()].clone()
+        let v: Option<i64> = try {
+            .Some(std.num.parse_i64(rest)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(n) = v else { return .None }
+        if n < -30_000_000i64 || n > 30_000_000i64 {
+            return .None
+        }
+        return .Some(CoordArg { relative: true, value: n.to_i32() })
+    }
+    let v: Option<i64> = try {
+        .Some(std.num.parse_i64(tok)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(n) = v else { return .None }
+    if n < -30_000_000i64 || n > 30_000_000i64 {
+        return .None
+    }
+    .Some(CoordArg { relative: false, value: n.to_i32() })
+}
+
+/// Resolves `(x, y, z)` `CoordArg`s against an optional sender origin (rejects `~` when `origin` is `.None`).
+@budget(max_heap_allocs: 0)
+pub fn resolve_command_pos(x: CoordArg, y: CoordArg, z: CoordArg, origin: Option<BlockPos3>) -> Option<BlockPos3> {
+    let base: BlockPos3 = match origin {
+        .Some(p) => p,
+        .None => {
+            if x.relative || y.relative || z.relative {
+                return .None
+            }
+            bpos(0i32, 0i32, 0i32)
+        },
+    }
+    let rx: i64 = if x.relative { base.x.to_i64() + x.value.to_i64() } else { x.value.to_i64() }
+    let ry: i64 = if y.relative { base.y.to_i64() + y.value.to_i64() } else { y.value.to_i64() }
+    let rz: i64 = if z.relative { base.z.to_i64() + z.value.to_i64() } else { z.value.to_i64() }
+    if rx < -30_000_000i64 || rx > 30_000_000i64 || rz < -30_000_000i64 || rz > 30_000_000i64 {
+        return .None
+    }
+    if ry < -2048i64 || ry > 2048i64 {
+        return .None
+    }
+    .Some(bpos(rx.to_i32(), ry.to_i32(), rz.to_i32()))
+}
+
+/// Parses raw command text (with or without a leading `/`) into a `TreeChopCommand`.
+pub fn parse_treechop_command(raw: str) -> TreeChopCommand {
+    if raw.is_empty() || raw.len() > COMMAND_MAX_BYTES {
+        if raw.starts_with("/treechop ") || raw.starts_with("treechop ") {
+            return .Invalid
+        }
+        return .NotOurs
+    }
+    let t: str = raw.trim().clone()
+    let body: str = if t.starts_with("/") { t[1u64..t.len()].clone() } else { t }
+    if body.is_empty() {
+        return .NotOurs
+    }
+    let raw_parts: Vec<str> = body.split(" ")
+    let toks: Vec<str> = Vec.with_capacity<str>(8u64)
+    let i: u64 = 0u64
+    while i < raw_parts.len() {
+        let p: str = raw_parts[i].trim().clone()
+        if !p.is_empty() {
+            if toks.len() < 8u64 {
+                toks.push(move p)
+            } else {
+                // Too many tokens; only mark invalid if root is ours.
+                if toks[0u64] == "treechop" || toks[0u64] == "treechop:treechop" {
+                    return .Invalid
+                }
+                return .NotOurs
+            }
+        }
+        i += 1u64
+    }
+    if toks.is_empty() {
+        return .NotOurs
+    }
+    if toks[0u64] != "treechop" && toks[0u64] != "treechop:treechop" {
+        return .NotOurs
+    }
+    if toks.len() < 2u64 {
+        return .Invalid
+    }
+    if toks[1u64] == "chop" {
+        if toks.len() != 6u64 {
+            return .Invalid
+        }
+        let .Some(x) = parse_coord_arg(toks[2u64]) else { return .Invalid }
+        let .Some(y) = parse_coord_arg(toks[3u64]) else { return .Invalid }
+        let .Some(z) = parse_coord_arg(toks[4u64]) else { return .Invalid }
+        let cnt_opt: Option<i64> = try {
+            .Some(std.num.parse_i64(toks[5u64])?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(cnt) = cnt_opt else { return .Invalid }
+        if cnt < 0i64 {
+            return .Invalid
+        }
+        let clamped: i32 = if cnt > COMMAND_MAX_CHOP_COUNT.to_i64() {
+            COMMAND_MAX_CHOP_COUNT
+        } else {
+            cnt.to_i32()
+        }
+        return .Chop { x, y, z, count: clamped }
+    }
+    if toks[1u64] == "fell" {
+        if toks.len() != 5u64 {
+            return .Invalid
+        }
+        let .Some(x) = parse_coord_arg(toks[2u64]) else { return .Invalid }
+        let .Some(y) = parse_coord_arg(toks[3u64]) else { return .Invalid }
+        let .Some(z) = parse_coord_arg(toks[4u64]) else { return .Invalid }
+        return .Fell { x, y, z }
+    }
+    .Invalid
+}

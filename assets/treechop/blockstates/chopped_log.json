@@ -1,0 +1,1180 @@
+{
+  "variants": {
+    "chops=1,shape=pillar": {
+      "model": "treechop:block/chopped_log/pillar_1"
+    },
+    "chops=2,shape=pillar": {
+      "model": "treechop:block/chopped_log/pillar_2"
+    },
+    "chops=3,shape=pillar": {
+      "model": "treechop:block/chopped_log/pillar_3"
+    },
+    "chops=4,shape=pillar": {
+      "model": "treechop:block/chopped_log/pillar_4"
+    },
+    "chops=5,shape=pillar": {
+      "model": "treechop:block/chopped_log/pillar_5"
+    },
+    "chops=6,shape=pillar": {
+      "model": "treechop:block/chopped_log/pillar_6"
+    },
+    "chops=7,shape=pillar": {
+      "model": "treechop:block/chopped_log/pillar_7"
+    },
+    "chops=1,shape=corner_nweu": {
+      "model": "treechop:block/chopped_log/corner_nweu_1"
+    },
+    "chops=2,shape=corner_nweu": {
+      "model": "treechop:block/chopped_log/corner_nweu_2"
+    },
+    "chops=3,shape=corner_nweu": {
+      "model": "treechop:block/chopped_log/corner_nweu_3"
+    },
+    "chops=4,shape=corner_nweu": {
+      "model": "treechop:block/chopped_log/corner_nweu_4"
+    },
+    "chops=5,shape=corner_nweu": {
+      "model": "treechop:block/chopped_log/corner_nweu_5"
+    },
+    "chops=6,shape=corner_nweu": {
+      "model": "treechop:block/chopped_log/corner_nweu_6"
+    },
+    "chops=7,shape=corner_nweu": {
+      "model": "treechop:block/chopped_log/corner_nweu_7"
+    },
+    "chops=1,shape=corner_nwed": {
+      "model": "treechop:block/chopped_log/corner_nwed_1"
+    },
+    "chops=2,shape=corner_nwed": {
+      "model": "treechop:block/chopped_log/corner_nwed_2"
+    },
+    "chops=3,shape=corner_nwed": {
+      "model": "treechop:block/chopped_log/corner_nwed_3"
+    },
+    "chops=4,shape=corner_nwed": {
+      "model": "treechop:block/chopped_log/corner_nwed_4"
+    },
+    "chops=5,shape=corner_nwed": {
+      "model": "treechop:block/chopped_log/corner_nwed_5"
+    },
+    "chops=6,shape=corner_nwed": {
+      "model": "treechop:block/chopped_log/corner_nwed_6"
+    },
+    "chops=7,shape=corner_nwed": {
+      "model": "treechop:block/chopped_log/corner_nwed_7"
+    },
+    "chops=1,shape=corner_nswu": {
+      "model": "treechop:block/chopped_log/corner_nswu_1"
+    },
+    "chops=2,shape=corner_nswu": {
+      "model": "treechop:block/chopped_log/corner_nswu_2"
+    },
+    "chops=3,shape=corner_nswu": {
+      "model": "treechop:block/chopped_log/corner_nswu_3"
+    },
+    "chops=4,shape=corner_nswu": {
+      "model": "treechop:block/chopped_log/corner_nswu_4"
+    },
+    "chops=5,shape=corner_nswu": {
+      "model": "treechop:block/chopped_log/corner_nswu_5"
+    },
+    "chops=6,shape=corner_nswu": {
+      "model": "treechop:block/chopped_log/corner_nswu_6"
+    },
+    "chops=7,shape=corner_nswu": {
+      "model": "treechop:block/chopped_log/corner_nswu_7"
+    },
+    "chops=1,shape=corner_nswd": {
+      "model": "treechop:block/chopped_log/corner_nswd_1"
+    },
+    "chops=2,shape=corner_nswd": {
+      "model": "treechop:block/chopped_log/corner_nswd_2"
+    },
+    "chops=3,shape=corner_nswd": {
+      "model": "treechop:block/chopped_log/corner_nswd_3"
+    },
+    "chops=4,shape=corner_nswd": {
+      "model": "treechop:block/chopped_log/corner_nswd_4"
+    },
+    "chops=5,shape=corner_nswd": {
+      "model": "treechop:block/chopped_log/corner_nswd_5"
+    },
+    "chops=6,shape=corner_nswd": {
+      "model": "treechop:block/chopped_log/corner_nswd_6"
+    },
+    "chops=7,shape=corner_nswd": {
+      "model": "treechop:block/chopped_log/corner_nswd_7"
+    },
+    "chops=1,shape=corner_nwud": {
+      "model": "treechop:block/chopped_log/corner_nwud_1"
+    },
+    "chops=2,shape=corner_nwud": {
+      "model": "treechop:block/chopped_log/corner_nwud_2"
+    },
+    "chops=3,shape=corner_nwud": {
+      "model": "treechop:block/chopped_log/corner_nwud_3"
+    },
+    "chops=4,shape=corner_nwud": {
+      "model": "treechop:block/chopped_log/corner_nwud_4"
+    },
+    "chops=5,shape=corner_nwud": {
+      "model": "treechop:block/chopped_log/corner_nwud_5"
+    },
+    "chops=6,shape=corner_nwud": {
+      "model": "treechop:block/chopped_log/corner_nwud_6"
+    },
+    "chops=7,shape=corner_nwud": {
+      "model": "treechop:block/chopped_log/corner_nwud_7"
+    },
+    "chops=1,shape=corner_sweu": {
+      "model": "treechop:block/chopped_log/corner_sweu_1"
+    },
+    "chops=2,shape=corner_sweu": {
+      "model": "treechop:block/chopped_log/corner_sweu_2"
+    },
+    "chops=3,shape=corner_sweu": {
+      "model": "treechop:block/chopped_log/corner_sweu_3"
+    },
+    "chops=4,shape=corner_sweu": {
+      "model": "treechop:block/chopped_log/corner_sweu_4"
+    },
+    "chops=5,shape=corner_sweu": {
+      "model": "treechop:block/chopped_log/corner_sweu_5"
+    },
+    "chops=6,shape=corner_sweu": {
+      "model": "treechop:block/chopped_log/corner_sweu_6"
+    },
+    "chops=7,shape=corner_sweu": {
+      "model": "treechop:block/chopped_log/corner_sweu_7"
+    },
+    "chops=1,shape=corner_swed": {
+      "model": "treechop:block/chopped_log/corner_swed_1"
+    },
+    "chops=2,shape=corner_swed": {
+      "model": "treechop:block/chopped_log/corner_swed_2"
+    },
+    "chops=3,shape=corner_swed": {
+      "model": "treechop:block/chopped_log/corner_swed_3"
+    },
+    "chops=4,shape=corner_swed": {
+      "model": "treechop:block/chopped_log/corner_swed_4"
+    },
+    "chops=5,shape=corner_swed": {
+      "model": "treechop:block/chopped_log/corner_swed_5"
+    },
+    "chops=6,shape=corner_swed": {
+      "model": "treechop:block/chopped_log/corner_swed_6"
+    },
+    "chops=7,shape=corner_swed": {
+      "model": "treechop:block/chopped_log/corner_swed_7"
+    },
+    "chops=1,shape=pillar_z": {
+      "model": "treechop:block/chopped_log/pillar_z_1"
+    },
+    "chops=2,shape=pillar_z": {
+      "model": "treechop:block/chopped_log/pillar_z_2"
+    },
+    "chops=3,shape=pillar_z": {
+      "model": "treechop:block/chopped_log/pillar_z_3"
+    },
+    "chops=4,shape=pillar_z": {
+      "model": "treechop:block/chopped_log/pillar_z_4"
+    },
+    "chops=5,shape=pillar_z": {
+      "model": "treechop:block/chopped_log/pillar_z_5"
+    },
+    "chops=6,shape=pillar_z": {
+      "model": "treechop:block/chopped_log/pillar_z_6"
+    },
+    "chops=7,shape=pillar_z": {
+      "model": "treechop:block/chopped_log/pillar_z_7"
+    },
+    "chops=1,shape=corner_swud": {
+      "model": "treechop:block/chopped_log/corner_swud_1"
+    },
+    "chops=2,shape=corner_swud": {
+      "model": "treechop:block/chopped_log/corner_swud_2"
+    },
+    "chops=3,shape=corner_swud": {
+      "model": "treechop:block/chopped_log/corner_swud_3"
+    },
+    "chops=4,shape=corner_swud": {
+      "model": "treechop:block/chopped_log/corner_swud_4"
+    },
+    "chops=5,shape=corner_swud": {
+      "model": "treechop:block/chopped_log/corner_swud_5"
+    },
+    "chops=6,shape=corner_swud": {
+      "model": "treechop:block/chopped_log/corner_swud_6"
+    },
+    "chops=7,shape=corner_swud": {
+      "model": "treechop:block/chopped_log/corner_swud_7"
+    },
+    "chops=1,shape=corner_nseu": {
+      "model": "treechop:block/chopped_log/corner_nseu_1"
+    },
+    "chops=2,shape=corner_nseu": {
+      "model": "treechop:block/chopped_log/corner_nseu_2"
+    },
+    "chops=3,shape=corner_nseu": {
+      "model": "treechop:block/chopped_log/corner_nseu_3"
+    },
+    "chops=4,shape=corner_nseu": {
+      "model": "treechop:block/chopped_log/corner_nseu_4"
+    },
+    "chops=5,shape=corner_nseu": {
+      "model": "treechop:block/chopped_log/corner_nseu_5"
+    },
+    "chops=6,shape=corner_nseu": {
+      "model": "treechop:block/chopped_log/corner_nseu_6"
+    },
+    "chops=7,shape=corner_nseu": {
+      "model": "treechop:block/chopped_log/corner_nseu_7"
+    },
+    "chops=1,shape=corner_nsed": {
+      "model": "treechop:block/chopped_log/corner_nsed_1"
+    },
+    "chops=2,shape=corner_nsed": {
+      "model": "treechop:block/chopped_log/corner_nsed_2"
+    },
+    "chops=3,shape=corner_nsed": {
+      "model": "treechop:block/chopped_log/corner_nsed_3"
+    },
+    "chops=4,shape=corner_nsed": {
+      "model": "treechop:block/chopped_log/corner_nsed_4"
+    },
+    "chops=5,shape=corner_nsed": {
+      "model": "treechop:block/chopped_log/corner_nsed_5"
+    },
+    "chops=6,shape=corner_nsed": {
+      "model": "treechop:block/chopped_log/corner_nsed_6"
+    },
+    "chops=7,shape=corner_nsed": {
+      "model": "treechop:block/chopped_log/corner_nsed_7"
+    },
+    "chops=1,shape=corner_neud": {
+      "model": "treechop:block/chopped_log/corner_neud_1"
+    },
+    "chops=2,shape=corner_neud": {
+      "model": "treechop:block/chopped_log/corner_neud_2"
+    },
+    "chops=3,shape=corner_neud": {
+      "model": "treechop:block/chopped_log/corner_neud_3"
+    },
+    "chops=4,shape=corner_neud": {
+      "model": "treechop:block/chopped_log/corner_neud_4"
+    },
+    "chops=5,shape=corner_neud": {
+      "model": "treechop:block/chopped_log/corner_neud_5"
+    },
+    "chops=6,shape=corner_neud": {
+      "model": "treechop:block/chopped_log/corner_neud_6"
+    },
+    "chops=7,shape=corner_neud": {
+      "model": "treechop:block/chopped_log/corner_neud_7"
+    },
+    "chops=1,shape=pillar_x": {
+      "model": "treechop:block/chopped_log/pillar_x_1"
+    },
+    "chops=2,shape=pillar_x": {
+      "model": "treechop:block/chopped_log/pillar_x_2"
+    },
+    "chops=3,shape=pillar_x": {
+      "model": "treechop:block/chopped_log/pillar_x_3"
+    },
+    "chops=4,shape=pillar_x": {
+      "model": "treechop:block/chopped_log/pillar_x_4"
+    },
+    "chops=5,shape=pillar_x": {
+      "model": "treechop:block/chopped_log/pillar_x_5"
+    },
+    "chops=6,shape=pillar_x": {
+      "model": "treechop:block/chopped_log/pillar_x_6"
+    },
+    "chops=7,shape=pillar_x": {
+      "model": "treechop:block/chopped_log/pillar_x_7"
+    },
+    "chops=1,shape=corner_seud": {
+      "model": "treechop:block/chopped_log/corner_seud_1"
+    },
+    "chops=2,shape=corner_seud": {
+      "model": "treechop:block/chopped_log/corner_seud_2"
+    },
+    "chops=3,shape=corner_seud": {
+      "model": "treechop:block/chopped_log/corner_seud_3"
+    },
+    "chops=4,shape=corner_seud": {
+      "model": "treechop:block/chopped_log/corner_seud_4"
+    },
+    "chops=5,shape=corner_seud": {
+      "model": "treechop:block/chopped_log/corner_seud_5"
+    },
+    "chops=6,shape=corner_seud": {
+      "model": "treechop:block/chopped_log/corner_seud_6"
+    },
+    "chops=7,shape=corner_seud": {
+      "model": "treechop:block/chopped_log/corner_seud_7"
+    },
+    "chops=1,shape=end_n": {
+      "model": "treechop:block/chopped_log/end_n_1"
+    },
+    "chops=2,shape=end_n": {
+      "model": "treechop:block/chopped_log/end_n_2"
+    },
+    "chops=3,shape=end_n": {
+      "model": "treechop:block/chopped_log/end_n_3"
+    },
+    "chops=4,shape=end_n": {
+      "model": "treechop:block/chopped_log/end_n_4"
+    },
+    "chops=5,shape=end_n": {
+      "model": "treechop:block/chopped_log/end_n_5"
+    },
+    "chops=6,shape=end_n": {
+      "model": "treechop:block/chopped_log/end_n_6"
+    },
+    "chops=7,shape=end_n": {
+      "model": "treechop:block/chopped_log/end_n_7"
+    },
+    "chops=1,shape=end_w": {
+      "model": "treechop:block/chopped_log/end_w_1"
+    },
+    "chops=2,shape=end_w": {
+      "model": "treechop:block/chopped_log/end_w_2"
+    },
+    "chops=3,shape=end_w": {
+      "model": "treechop:block/chopped_log/end_w_3"
+    },
+    "chops=4,shape=end_w": {
+      "model": "treechop:block/chopped_log/end_w_4"
+    },
+    "chops=5,shape=end_w": {
+      "model": "treechop:block/chopped_log/end_w_5"
+    },
+    "chops=6,shape=end_w": {
+      "model": "treechop:block/chopped_log/end_w_6"
+    },
+    "chops=7,shape=end_w": {
+      "model": "treechop:block/chopped_log/end_w_7"
+    },
+    "chops=1,shape=corner_nwu": {
+      "model": "treechop:block/chopped_log/corner_nwu_1"
+    },
+    "chops=2,shape=corner_nwu": {
+      "model": "treechop:block/chopped_log/corner_nwu_2"
+    },
+    "chops=3,shape=corner_nwu": {
+      "model": "treechop:block/chopped_log/corner_nwu_3"
+    },
+    "chops=4,shape=corner_nwu": {
+      "model": "treechop:block/chopped_log/corner_nwu_4"
+    },
+    "chops=5,shape=corner_nwu": {
+      "model": "treechop:block/chopped_log/corner_nwu_5"
+    },
+    "chops=6,shape=corner_nwu": {
+      "model": "treechop:block/chopped_log/corner_nwu_6"
+    },
+    "chops=7,shape=corner_nwu": {
+      "model": "treechop:block/chopped_log/corner_nwu_7"
+    },
+    "chops=1,shape=corner_nwd": {
+      "model": "treechop:block/chopped_log/corner_nwd_1"
+    },
+    "chops=2,shape=corner_nwd": {
+      "model": "treechop:block/chopped_log/corner_nwd_2"
+    },
+    "chops=3,shape=corner_nwd": {
+      "model": "treechop:block/chopped_log/corner_nwd_3"
+    },
+    "chops=4,shape=corner_nwd": {
+      "model": "treechop:block/chopped_log/corner_nwd_4"
+    },
+    "chops=5,shape=corner_nwd": {
+      "model": "treechop:block/chopped_log/corner_nwd_5"
+    },
+    "chops=6,shape=corner_nwd": {
+      "model": "treechop:block/chopped_log/corner_nwd_6"
+    },
+    "chops=7,shape=corner_nwd": {
+      "model": "treechop:block/chopped_log/corner_nwd_7"
+    },
+    "chops=1,shape=end_s": {
+      "model": "treechop:block/chopped_log/end_s_1"
+    },
+    "chops=2,shape=end_s": {
+      "model": "treechop:block/chopped_log/end_s_2"
+    },
+    "chops=3,shape=end_s": {
+      "model": "treechop:block/chopped_log/end_s_3"
+    },
+    "chops=4,shape=end_s": {
+      "model": "treechop:block/chopped_log/end_s_4"
+    },
+    "chops=5,shape=end_s": {
+      "model": "treechop:block/chopped_log/end_s_5"
+    },
+    "chops=6,shape=end_s": {
+      "model": "treechop:block/chopped_log/end_s_6"
+    },
+    "chops=7,shape=end_s": {
+      "model": "treechop:block/chopped_log/end_s_7"
+    },
+    "chops=1,shape=corner_weu": {
+      "model": "treechop:block/chopped_log/corner_weu_1"
+    },
+    "chops=2,shape=corner_weu": {
+      "model": "treechop:block/chopped_log/corner_weu_2"
+    },
+    "chops=3,shape=corner_weu": {
+      "model": "treechop:block/chopped_log/corner_weu_3"
+    },
+    "chops=4,shape=corner_weu": {
+      "model": "treechop:block/chopped_log/corner_weu_4"
+    },
+    "chops=5,shape=corner_weu": {
+      "model": "treechop:block/chopped_log/corner_weu_5"
+    },
+    "chops=6,shape=corner_weu": {
+      "model": "treechop:block/chopped_log/corner_weu_6"
+    },
+    "chops=7,shape=corner_weu": {
+      "model": "treechop:block/chopped_log/corner_weu_7"
+    },
+    "chops=1,shape=corner_wed": {
+      "model": "treechop:block/chopped_log/corner_wed_1"
+    },
+    "chops=2,shape=corner_wed": {
+      "model": "treechop:block/chopped_log/corner_wed_2"
+    },
+    "chops=3,shape=corner_wed": {
+      "model": "treechop:block/chopped_log/corner_wed_3"
+    },
+    "chops=4,shape=corner_wed": {
+      "model": "treechop:block/chopped_log/corner_wed_4"
+    },
+    "chops=5,shape=corner_wed": {
+      "model": "treechop:block/chopped_log/corner_wed_5"
+    },
+    "chops=6,shape=corner_wed": {
+      "model": "treechop:block/chopped_log/corner_wed_6"
+    },
+    "chops=7,shape=corner_wed": {
+      "model": "treechop:block/chopped_log/corner_wed_7"
+    },
+    "chops=1,shape=corner_swu": {
+      "model": "treechop:block/chopped_log/corner_swu_1"
+    },
+    "chops=2,shape=corner_swu": {
+      "model": "treechop:block/chopped_log/corner_swu_2"
+    },
+    "chops=3,shape=corner_swu": {
+      "model": "treechop:block/chopped_log/corner_swu_3"
+    },
+    "chops=4,shape=corner_swu": {
+      "model": "treechop:block/chopped_log/corner_swu_4"
+    },
+    "chops=5,shape=corner_swu": {
+      "model": "treechop:block/chopped_log/corner_swu_5"
+    },
+    "chops=6,shape=corner_swu": {
+      "model": "treechop:block/chopped_log/corner_swu_6"
+    },
+    "chops=7,shape=corner_swu": {
+      "model": "treechop:block/chopped_log/corner_swu_7"
+    },
+    "chops=1,shape=corner_swd": {
+      "model": "treechop:block/chopped_log/corner_swd_1"
+    },
+    "chops=2,shape=corner_swd": {
+      "model": "treechop:block/chopped_log/corner_swd_2"
+    },
+    "chops=3,shape=corner_swd": {
+      "model": "treechop:block/chopped_log/corner_swd_3"
+    },
+    "chops=4,shape=corner_swd": {
+      "model": "treechop:block/chopped_log/corner_swd_4"
+    },
+    "chops=5,shape=corner_swd": {
+      "model": "treechop:block/chopped_log/corner_swd_5"
+    },
+    "chops=6,shape=corner_swd": {
+      "model": "treechop:block/chopped_log/corner_swd_6"
+    },
+    "chops=7,shape=corner_swd": {
+      "model": "treechop:block/chopped_log/corner_swd_7"
+    },
+    "chops=1,shape=corner_wud": {
+      "model": "treechop:block/chopped_log/corner_wud_1"
+    },
+    "chops=2,shape=corner_wud": {
+      "model": "treechop:block/chopped_log/corner_wud_2"
+    },
+    "chops=3,shape=corner_wud": {
+      "model": "treechop:block/chopped_log/corner_wud_3"
+    },
+    "chops=4,shape=corner_wud": {
+      "model": "treechop:block/chopped_log/corner_wud_4"
+    },
+    "chops=5,shape=corner_wud": {
+      "model": "treechop:block/chopped_log/corner_wud_5"
+    },
+    "chops=6,shape=corner_wud": {
+      "model": "treechop:block/chopped_log/corner_wud_6"
+    },
+    "chops=7,shape=corner_wud": {
+      "model": "treechop:block/chopped_log/corner_wud_7"
+    },
+    "chops=1,shape=end_e": {
+      "model": "treechop:block/chopped_log/end_e_1"
+    },
+    "chops=2,shape=end_e": {
+      "model": "treechop:block/chopped_log/end_e_2"
+    },
+    "chops=3,shape=end_e": {
+      "model": "treechop:block/chopped_log/end_e_3"
+    },
+    "chops=4,shape=end_e": {
+      "model": "treechop:block/chopped_log/end_e_4"
+    },
+    "chops=5,shape=end_e": {
+      "model": "treechop:block/chopped_log/end_e_5"
+    },
+    "chops=6,shape=end_e": {
+      "model": "treechop:block/chopped_log/end_e_6"
+    },
+    "chops=7,shape=end_e": {
+      "model": "treechop:block/chopped_log/end_e_7"
+    },
+    "chops=1,shape=corner_neu": {
+      "model": "treechop:block/chopped_log/corner_neu_1"
+    },
+    "chops=2,shape=corner_neu": {
+      "model": "treechop:block/chopped_log/corner_neu_2"
+    },
+    "chops=3,shape=corner_neu": {
+      "model": "treechop:block/chopped_log/corner_neu_3"
+    },
+    "chops=4,shape=corner_neu": {
+      "model": "treechop:block/chopped_log/corner_neu_4"
+    },
+    "chops=5,shape=corner_neu": {
+      "model": "treechop:block/chopped_log/corner_neu_5"
+    },
+    "chops=6,shape=corner_neu": {
+      "model": "treechop:block/chopped_log/corner_neu_6"
+    },
+    "chops=7,shape=corner_neu": {
+      "model": "treechop:block/chopped_log/corner_neu_7"
+    },
+    "chops=1,shape=corner_ned": {
+      "model": "treechop:block/chopped_log/corner_ned_1"
+    },
+    "chops=2,shape=corner_ned": {
+      "model": "treechop:block/chopped_log/corner_ned_2"
+    },
+    "chops=3,shape=corner_ned": {
+      "model": "treechop:block/chopped_log/corner_ned_3"
+    },
+    "chops=4,shape=corner_ned": {
+      "model": "treechop:block/chopped_log/corner_ned_4"
+    },
+    "chops=5,shape=corner_ned": {
+      "model": "treechop:block/chopped_log/corner_ned_5"
+    },
+    "chops=6,shape=corner_ned": {
+      "model": "treechop:block/chopped_log/corner_ned_6"
+    },
+    "chops=7,shape=corner_ned": {
+      "model": "treechop:block/chopped_log/corner_ned_7"
+    },
+    "chops=1,shape=end_u": {
+      "model": "treechop:block/chopped_log/end_u_1"
+    },
+    "chops=2,shape=end_u": {
+      "model": "treechop:block/chopped_log/end_u_2"
+    },
+    "chops=3,shape=end_u": {
+      "model": "treechop:block/chopped_log/end_u_3"
+    },
+    "chops=4,shape=end_u": {
+      "model": "treechop:block/chopped_log/end_u_4"
+    },
+    "chops=5,shape=end_u": {
+      "model": "treechop:block/chopped_log/end_u_5"
+    },
+    "chops=6,shape=end_u": {
+      "model": "treechop:block/chopped_log/end_u_6"
+    },
+    "chops=7,shape=end_u": {
+      "model": "treechop:block/chopped_log/end_u_7"
+    },
+    "chops=1,shape=end_d": {
+      "model": "treechop:block/chopped_log/end_d_1"
+    },
+    "chops=2,shape=end_d": {
+      "model": "treechop:block/chopped_log/end_d_2"
+    },
+    "chops=3,shape=end_d": {
+      "model": "treechop:block/chopped_log/end_d_3"
+    },
+    "chops=4,shape=end_d": {
+      "model": "treechop:block/chopped_log/end_d_4"
+    },
+    "chops=5,shape=end_d": {
+      "model": "treechop:block/chopped_log/end_d_5"
+    },
+    "chops=6,shape=end_d": {
+      "model": "treechop:block/chopped_log/end_d_6"
+    },
+    "chops=7,shape=end_d": {
+      "model": "treechop:block/chopped_log/end_d_7"
+    },
+    "chops=1,shape=corner_nud": {
+      "model": "treechop:block/chopped_log/corner_nud_1"
+    },
+    "chops=2,shape=corner_nud": {
+      "model": "treechop:block/chopped_log/corner_nud_2"
+    },
+    "chops=3,shape=corner_nud": {
+      "model": "treechop:block/chopped_log/corner_nud_3"
+    },
+    "chops=4,shape=corner_nud": {
+      "model": "treechop:block/chopped_log/corner_nud_4"
+    },
+    "chops=5,shape=corner_nud": {
+      "model": "treechop:block/chopped_log/corner_nud_5"
+    },
+    "chops=6,shape=corner_nud": {
+      "model": "treechop:block/chopped_log/corner_nud_6"
+    },
+    "chops=7,shape=corner_nud": {
+      "model": "treechop:block/chopped_log/corner_nud_7"
+    },
+    "chops=1,shape=corner_seu": {
+      "model": "treechop:block/chopped_log/corner_seu_1"
+    },
+    "chops=2,shape=corner_seu": {
+      "model": "treechop:block/chopped_log/corner_seu_2"
+    },
+    "chops=3,shape=corner_seu": {
+      "model": "treechop:block/chopped_log/corner_seu_3"
+    },
+    "chops=4,shape=corner_seu": {
+      "model": "treechop:block/chopped_log/corner_seu_4"
+    },
+    "chops=5,shape=corner_seu": {
+      "model": "treechop:block/chopped_log/corner_seu_5"
+    },
+    "chops=6,shape=corner_seu": {
+      "model": "treechop:block/chopped_log/corner_seu_6"
+    },
+    "chops=7,shape=corner_seu": {
+      "model": "treechop:block/chopped_log/corner_seu_7"
+    },
+    "chops=1,shape=corner_sed": {
+      "model": "treechop:block/chopped_log/corner_sed_1"
+    },
+    "chops=2,shape=corner_sed": {
+      "model": "treechop:block/chopped_log/corner_sed_2"
+    },
+    "chops=3,shape=corner_sed": {
+      "model": "treechop:block/chopped_log/corner_sed_3"
+    },
+    "chops=4,shape=corner_sed": {
+      "model": "treechop:block/chopped_log/corner_sed_4"
+    },
+    "chops=5,shape=corner_sed": {
+      "model": "treechop:block/chopped_log/corner_sed_5"
+    },
+    "chops=6,shape=corner_sed": {
+      "model": "treechop:block/chopped_log/corner_sed_6"
+    },
+    "chops=7,shape=corner_sed": {
+      "model": "treechop:block/chopped_log/corner_sed_7"
+    },
+    "chops=1,shape=corner_eud": {
+      "model": "treechop:block/chopped_log/corner_eud_1"
+    },
+    "chops=2,shape=corner_eud": {
+      "model": "treechop:block/chopped_log/corner_eud_2"
+    },
+    "chops=3,shape=corner_eud": {
+      "model": "treechop:block/chopped_log/corner_eud_3"
+    },
+    "chops=4,shape=corner_eud": {
+      "model": "treechop:block/chopped_log/corner_eud_4"
+    },
+    "chops=5,shape=corner_eud": {
+      "model": "treechop:block/chopped_log/corner_eud_5"
+    },
+    "chops=6,shape=corner_eud": {
+      "model": "treechop:block/chopped_log/corner_eud_6"
+    },
+    "chops=7,shape=corner_eud": {
+      "model": "treechop:block/chopped_log/corner_eud_7"
+    },
+    "chops=1,shape=corner_sud": {
+      "model": "treechop:block/chopped_log/corner_sud_1"
+    },
+    "chops=2,shape=corner_sud": {
+      "model": "treechop:block/chopped_log/corner_sud_2"
+    },
+    "chops=3,shape=corner_sud": {
+      "model": "treechop:block/chopped_log/corner_sud_3"
+    },
+    "chops=4,shape=corner_sud": {
+      "model": "treechop:block/chopped_log/corner_sud_4"
+    },
+    "chops=5,shape=corner_sud": {
+      "model": "treechop:block/chopped_log/corner_sud_5"
+    },
+    "chops=6,shape=corner_sud": {
+      "model": "treechop:block/chopped_log/corner_sud_6"
+    },
+    "chops=7,shape=corner_sud": {
+      "model": "treechop:block/chopped_log/corner_sud_7"
+    },
+    "chops=1,shape=corner_nw": {
+      "model": "treechop:block/chopped_log/corner_nw_1"
+    },
+    "chops=2,shape=corner_nw": {
+      "model": "treechop:block/chopped_log/corner_nw_2"
+    },
+    "chops=3,shape=corner_nw": {
+      "model": "treechop:block/chopped_log/corner_nw_3"
+    },
+    "chops=4,shape=corner_nw": {
+      "model": "treechop:block/chopped_log/corner_nw_4"
+    },
+    "chops=5,shape=corner_nw": {
+      "model": "treechop:block/chopped_log/corner_nw_5"
+    },
+    "chops=6,shape=corner_nw": {
+      "model": "treechop:block/chopped_log/corner_nw_6"
+    },
+    "chops=7,shape=corner_nw": {
+      "model": "treechop:block/chopped_log/corner_nw_7"
+    },
+    "chops=1,shape=slab_yz": {
+      "model": "treechop:block/chopped_log/slab_yz_1"
+    },
+    "chops=2,shape=slab_yz": {
+      "model": "treechop:block/chopped_log/slab_yz_2"
+    },
+    "chops=3,shape=slab_yz": {
+      "model": "treechop:block/chopped_log/slab_yz_3"
+    },
+    "chops=4,shape=slab_yz": {
+      "model": "treechop:block/chopped_log/slab_yz_4"
+    },
+    "chops=5,shape=slab_yz": {
+      "model": "treechop:block/chopped_log/slab_yz_5"
+    },
+    "chops=6,shape=slab_yz": {
+      "model": "treechop:block/chopped_log/slab_yz_6"
+    },
+    "chops=7,shape=slab_yz": {
+      "model": "treechop:block/chopped_log/slab_yz_7"
+    },
+    "chops=1,shape=corner_sw": {
+      "model": "treechop:block/chopped_log/corner_sw_1"
+    },
+    "chops=2,shape=corner_sw": {
+      "model": "treechop:block/chopped_log/corner_sw_2"
+    },
+    "chops=3,shape=corner_sw": {
+      "model": "treechop:block/chopped_log/corner_sw_3"
+    },
+    "chops=4,shape=corner_sw": {
+      "model": "treechop:block/chopped_log/corner_sw_4"
+    },
+    "chops=5,shape=corner_sw": {
+      "model": "treechop:block/chopped_log/corner_sw_5"
+    },
+    "chops=6,shape=corner_sw": {
+      "model": "treechop:block/chopped_log/corner_sw_6"
+    },
+    "chops=7,shape=corner_sw": {
+      "model": "treechop:block/chopped_log/corner_sw_7"
+    },
+    "chops=1,shape=corner_wu": {
+      "model": "treechop:block/chopped_log/corner_wu_1"
+    },
+    "chops=2,shape=corner_wu": {
+      "model": "treechop:block/chopped_log/corner_wu_2"
+    },
+    "chops=3,shape=corner_wu": {
+      "model": "treechop:block/chopped_log/corner_wu_3"
+    },
+    "chops=4,shape=corner_wu": {
+      "model": "treechop:block/chopped_log/corner_wu_4"
+    },
+    "chops=5,shape=corner_wu": {
+      "model": "treechop:block/chopped_log/corner_wu_5"
+    },
+    "chops=6,shape=corner_wu": {
+      "model": "treechop:block/chopped_log/corner_wu_6"
+    },
+    "chops=7,shape=corner_wu": {
+      "model": "treechop:block/chopped_log/corner_wu_7"
+    },
+    "chops=1,shape=corner_wd": {
+      "model": "treechop:block/chopped_log/corner_wd_1"
+    },
+    "chops=2,shape=corner_wd": {
+      "model": "treechop:block/chopped_log/corner_wd_2"
+    },
+    "chops=3,shape=corner_wd": {
+      "model": "treechop:block/chopped_log/corner_wd_3"
+    },
+    "chops=4,shape=corner_wd": {
+      "model": "treechop:block/chopped_log/corner_wd_4"
+    },
+    "chops=5,shape=corner_wd": {
+      "model": "treechop:block/chopped_log/corner_wd_5"
+    },
+    "chops=6,shape=corner_wd": {
+      "model": "treechop:block/chopped_log/corner_wd_6"
+    },
+    "chops=7,shape=corner_wd": {
+      "model": "treechop:block/chopped_log/corner_wd_7"
+    },
+    "chops=1,shape=corner_ne": {
+      "model": "treechop:block/chopped_log/corner_ne_1"
+    },
+    "chops=2,shape=corner_ne": {
+      "model": "treechop:block/chopped_log/corner_ne_2"
+    },
+    "chops=3,shape=corner_ne": {
+      "model": "treechop:block/chopped_log/corner_ne_3"
+    },
+    "chops=4,shape=corner_ne": {
+      "model": "treechop:block/chopped_log/corner_ne_4"
+    },
+    "chops=5,shape=corner_ne": {
+      "model": "treechop:block/chopped_log/corner_ne_5"
+    },
+    "chops=6,shape=corner_ne": {
+      "model": "treechop:block/chopped_log/corner_ne_6"
+    },
+    "chops=7,shape=corner_ne": {
+      "model": "treechop:block/chopped_log/corner_ne_7"
+    },
+    "chops=1,shape=slab_xy": {
+      "model": "treechop:block/chopped_log/slab_xy_1"
+    },
+    "chops=2,shape=slab_xy": {
+      "model": "treechop:block/chopped_log/slab_xy_2"
+    },
+    "chops=3,shape=slab_xy": {
+      "model": "treechop:block/chopped_log/slab_xy_3"
+    },
+    "chops=4,shape=slab_xy": {
+      "model": "treechop:block/chopped_log/slab_xy_4"
+    },
+    "chops=5,shape=slab_xy": {
+      "model": "treechop:block/chopped_log/slab_xy_5"
+    },
+    "chops=6,shape=slab_xy": {
+      "model": "treechop:block/chopped_log/slab_xy_6"
+    },
+    "chops=7,shape=slab_xy": {
+      "model": "treechop:block/chopped_log/slab_xy_7"
+    },
+    "chops=1,shape=corner_nu": {
+      "model": "treechop:block/chopped_log/corner_nu_1"
+    },
+    "chops=2,shape=corner_nu": {
+      "model": "treechop:block/chopped_log/corner_nu_2"
+    },
+    "chops=3,shape=corner_nu": {
+      "model": "treechop:block/chopped_log/corner_nu_3"
+    },
+    "chops=4,shape=corner_nu": {
+      "model": "treechop:block/chopped_log/corner_nu_4"
+    },
+    "chops=5,shape=corner_nu": {
+      "model": "treechop:block/chopped_log/corner_nu_5"
+    },
+    "chops=6,shape=corner_nu": {
+      "model": "treechop:block/chopped_log/corner_nu_6"
+    },
+    "chops=7,shape=corner_nu": {
+      "model": "treechop:block/chopped_log/corner_nu_7"
+    },
+    "chops=1,shape=corner_nd": {
+      "model": "treechop:block/chopped_log/corner_nd_1"
+    },
+    "chops=2,shape=corner_nd": {
+      "model": "treechop:block/chopped_log/corner_nd_2"
+    },
+    "chops=3,shape=corner_nd": {
+      "model": "treechop:block/chopped_log/corner_nd_3"
+    },
+    "chops=4,shape=corner_nd": {
+      "model": "treechop:block/chopped_log/corner_nd_4"
+    },
+    "chops=5,shape=corner_nd": {
+      "model": "treechop:block/chopped_log/corner_nd_5"
+    },
+    "chops=6,shape=corner_nd": {
+      "model": "treechop:block/chopped_log/corner_nd_6"
+    },
+    "chops=7,shape=corner_nd": {
+      "model": "treechop:block/chopped_log/corner_nd_7"
+    },
+    "chops=1,shape=corner_se": {
+      "model": "treechop:block/chopped_log/corner_se_1"
+    },
+    "chops=2,shape=corner_se": {
+      "model": "treechop:block/chopped_log/corner_se_2"
+    },
+    "chops=3,shape=corner_se": {
+      "model": "treechop:block/chopped_log/corner_se_3"
+    },
+    "chops=4,shape=corner_se": {
+      "model": "treechop:block/chopped_log/corner_se_4"
+    },
+    "chops=5,shape=corner_se": {
+      "model": "treechop:block/chopped_log/corner_se_5"
+    },
+    "chops=6,shape=corner_se": {
+      "model": "treechop:block/chopped_log/corner_se_6"
+    },
+    "chops=7,shape=corner_se": {
+      "model": "treechop:block/chopped_log/corner_se_7"
+    },
+    "chops=1,shape=corner_eu": {
+      "model": "treechop:block/chopped_log/corner_eu_1"
+    },
+    "chops=2,shape=corner_eu": {
+      "model": "treechop:block/chopped_log/corner_eu_2"
+    },
+    "chops=3,shape=corner_eu": {
+      "model": "treechop:block/chopped_log/corner_eu_3"
+    },
+    "chops=4,shape=corner_eu": {
+      "model": "treechop:block/chopped_log/corner_eu_4"
+    },
+    "chops=5,shape=corner_eu": {
+      "model": "treechop:block/chopped_log/corner_eu_5"
+    },
+    "chops=6,shape=corner_eu": {
+      "model": "treechop:block/chopped_log/corner_eu_6"
+    },
+    "chops=7,shape=corner_eu": {
+      "model": "treechop:block/chopped_log/corner_eu_7"
+    },
+    "chops=1,shape=corner_ed": {
+      "model": "treechop:block/chopped_log/corner_ed_1"
+    },
+    "chops=2,shape=corner_ed": {
+      "model": "treechop:block/chopped_log/corner_ed_2"
+    },
+    "chops=3,shape=corner_ed": {
+      "model": "treechop:block/chopped_log/corner_ed_3"
+    },
+    "chops=4,shape=corner_ed": {
+      "model": "treechop:block/chopped_log/corner_ed_4"
+    },
+    "chops=5,shape=corner_ed": {
+      "model": "treechop:block/chopped_log/corner_ed_5"
+    },
+    "chops=6,shape=corner_ed": {
+      "model": "treechop:block/chopped_log/corner_ed_6"
+    },
+    "chops=7,shape=corner_ed": {
+      "model": "treechop:block/chopped_log/corner_ed_7"
+    },
+    "chops=1,shape=corner_su": {
+      "model": "treechop:block/chopped_log/corner_su_1"
+    },
+    "chops=2,shape=corner_su": {
+      "model": "treechop:block/chopped_log/corner_su_2"
+    },
+    "chops=3,shape=corner_su": {
+      "model": "treechop:block/chopped_log/corner_su_3"
+    },
+    "chops=4,shape=corner_su": {
+      "model": "treechop:block/chopped_log/corner_su_4"
+    },
+    "chops=5,shape=corner_su": {
+      "model": "treechop:block/chopped_log/corner_su_5"
+    },
+    "chops=6,shape=corner_su": {
+      "model": "treechop:block/chopped_log/corner_su_6"
+    },
+    "chops=7,shape=corner_su": {
+      "model": "treechop:block/chopped_log/corner_su_7"
+    },
+    "chops=1,shape=corner_sd": {
+      "model": "treechop:block/chopped_log/corner_sd_1"
+    },
+    "chops=2,shape=corner_sd": {
+      "model": "treechop:block/chopped_log/corner_sd_2"
+    },
+    "chops=3,shape=corner_sd": {
+      "model": "treechop:block/chopped_log/corner_sd_3"
+    },
+    "chops=4,shape=corner_sd": {
+      "model": "treechop:block/chopped_log/corner_sd_4"
+    },
+    "chops=5,shape=corner_sd": {
+      "model": "treechop:block/chopped_log/corner_sd_5"
+    },
+    "chops=6,shape=corner_sd": {
+      "model": "treechop:block/chopped_log/corner_sd_6"
+    },
+    "chops=7,shape=corner_sd": {
+      "model": "treechop:block/chopped_log/corner_sd_7"
+    },
+    "chops=1,shape=slab_xz": {
+      "model": "treechop:block/chopped_log/slab_xz_1"
+    },
+    "chops=2,shape=slab_xz": {
+      "model": "treechop:block/chopped_log/slab_xz_2"
+    },
+    "chops=3,shape=slab_xz": {
+      "model": "treechop:block/chopped_log/slab_xz_3"
+    },
+    "chops=4,shape=slab_xz": {
+      "model": "treechop:block/chopped_log/slab_xz_4"
+    },
+    "chops=5,shape=slab_xz": {
+      "model": "treechop:block/chopped_log/slab_xz_5"
+    },
+    "chops=6,shape=slab_xz": {
+      "model": "treechop:block/chopped_log/slab_xz_6"
+    },
+    "chops=7,shape=slab_xz": {
+      "model": "treechop:block/chopped_log/slab_xz_7"
+    },
+    "chops=1,shape=side_w": {
+      "model": "treechop:block/chopped_log/side_w_1"
+    },
+    "chops=2,shape=side_w": {
+      "model": "treechop:block/chopped_log/side_w_2"
+    },
+    "chops=3,shape=side_w": {
+      "model": "treechop:block/chopped_log/side_w_3"
+    },
+    "chops=4,shape=side_w": {
+      "model": "treechop:block/chopped_log/side_w_4"
+    },
+    "chops=5,shape=side_w": {
+      "model": "treechop:block/chopped_log/side_w_5"
+    },
+    "chops=6,shape=side_w": {
+      "model": "treechop:block/chopped_log/side_w_6"
+    },
+    "chops=7,shape=side_w": {
+      "model": "treechop:block/chopped_log/side_w_7"
+    },
+    "chops=1,shape=side_n": {
+      "model": "treechop:block/chopped_log/side_n_1"
+    },
+    "chops=2,shape=side_n": {
+      "model": "treechop:block/chopped_log/side_n_2"
+    },
+    "chops=3,shape=side_n": {
+      "model": "treechop:block/chopped_log/side_n_3"
+    },
+    "chops=4,shape=side_n": {
+      "model": "treechop:block/chopped_log/side_n_4"
+    },
+    "chops=5,shape=side_n": {
+      "model": "treechop:block/chopped_log/side_n_5"
+    },
+    "chops=6,shape=side_n": {
+      "model": "treechop:block/chopped_log/side_n_6"
+    },
+    "chops=7,shape=side_n": {
+      "model": "treechop:block/chopped_log/side_n_7"
+    },
+    "chops=1,shape=side_e": {
+      "model": "treechop:block/chopped_log/side_e_1"
+    },
+    "chops=2,shape=side_e": {
+      "model": "treechop:block/chopped_log/side_e_2"
+    },
+    "chops=3,shape=side_e": {
+      "model": "treechop:block/chopped_log/side_e_3"
+    },
+    "chops=4,shape=side_e": {
+      "model": "treechop:block/chopped_log/side_e_4"
+    },
+    "chops=5,shape=side_e": {
+      "model": "treechop:block/chopped_log/side_e_5"
+    },
+    "chops=6,shape=side_e": {
+      "model": "treechop:block/chopped_log/side_e_6"
+    },
+    "chops=7,shape=side_e": {
+      "model": "treechop:block/chopped_log/side_e_7"
+    },
+    "chops=1,shape=side_s": {
+      "model": "treechop:block/chopped_log/side_s_1"
+    },
+    "chops=2,shape=side_s": {
+      "model": "treechop:block/chopped_log/side_s_2"
+    },
+    "chops=3,shape=side_s": {
+      "model": "treechop:block/chopped_log/side_s_3"
+    },
+    "chops=4,shape=side_s": {
+      "model": "treechop:block/chopped_log/side_s_4"
+    },
+    "chops=5,shape=side_s": {
+      "model": "treechop:block/chopped_log/side_s_5"
+    },
+    "chops=6,shape=side_s": {
+      "model": "treechop:block/chopped_log/side_s_6"
+    },
+    "chops=7,shape=side_s": {
+      "model": "treechop:block/chopped_log/side_s_7"
+    },
+    "chops=1,shape=side_u": {
+      "model": "treechop:block/chopped_log/side_u_1"
+    },
+    "chops=2,shape=side_u": {
+      "model": "treechop:block/chopped_log/side_u_2"
+    },
+    "chops=3,shape=side_u": {
+      "model": "treechop:block/chopped_log/side_u_3"
+    },
+    "chops=4,shape=side_u": {
+      "model": "treechop:block/chopped_log/side_u_4"
+    },
+    "chops=5,shape=side_u": {
+      "model": "treechop:block/chopped_log/side_u_5"
+    },
+    "chops=6,shape=side_u": {
+      "model": "treechop:block/chopped_log/side_u_6"
+    },
+    "chops=7,shape=side_u": {
+      "model": "treechop:block/chopped_log/side_u_7"
+    },
+    "chops=1,shape=side_d": {
+      "model": "treechop:block/chopped_log/side_d_1"
+    },
+    "chops=2,shape=side_d": {
+      "model": "treechop:block/chopped_log/side_d_2"
+    },
+    "chops=3,shape=side_d": {
+      "model": "treechop:block/chopped_log/side_d_3"
+    },
+    "chops=4,shape=side_d": {
+      "model": "treechop:block/chopped_log/side_d_4"
+    },
+    "chops=5,shape=side_d": {
+      "model": "treechop:block/chopped_log/side_d_5"
+    },
+    "chops=6,shape=side_d": {
+      "model": "treechop:block/chopped_log/side_d_6"
+    },
+    "chops=7,shape=side_d": {
+      "model": "treechop:block/chopped_log/side_d_7"
+    }
+  }
+}

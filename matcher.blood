@@ -1,0 +1,974 @@
+namespace treechop
+
+// Upstream `ResourceIdentifier` parsing and matching (`mod:id`, bare `id`,
+// `#mod:tag`, `@mod`, and bounded full-string regex patterns), plus
+// zero-allocation `ns:path[k=v,...]` block-state inspection and stripped-state
+// resolution (all vanilla 26.4.1 woods/stems/hyphae/bamboo, huge mushroom
+// `PipeBlock` all-false faces, and upstream `stripped_` token inference).
+
+/// Maximum backtracking steps allowed per `regex_match_full` call (prevents ReDoS).
+pub const REGEX_MAX_STEPS: u32 = 4096u32
+/// Maximum nesting depth allowed in `regex_match_full` (protects the 1 MiB JVM stack).
+pub const REGEX_MAX_DEPTH: u32 = 16u32
+/// Maximum regex pattern length accepted in bytes.
+pub const REGEX_MAX_PATTERN_BYTES: u64 = 256u64
+/// Maximum entries parsed from one comma-separated config resource list.
+pub const MAX_RESOURCE_LIST_ENTRIES: u64 = 512u64
+
+/// Kind of parsed `ResourceIdentifier`.
+@derive(Copy, Eq)
+pub enum ResourceIdKind {
+    /// Exact `namespace:path` registry ID.
+    Single
+    /// Tag `#namespace:path`.
+    Tag
+    /// Entire namespace `@namespace`.
+    Namespace
+    /// Full-string regex pattern matched against `namespace:path`.
+    Pattern
+}
+
+/// One parsed `ResourceIdentifier` entry (mirrors upstream `ht.treechop.common.config.resource`).
+@derive(Eq)
+pub struct ResourceRule {
+    /// Rule kind.
+    pub kind: ResourceIdKind
+    /// Normalized text (`ns:path` for `Single`/`Tag`, `ns` for `Namespace`, raw pattern for `Pattern`).
+    pub text: str
+    /// `xxh64(text, 0)` for `Single` and `Tag`, `0` otherwise.
+    pub hash: u64
+}
+
+/// Parsed list of `ResourceRule` entries with fast flags for whether namespace/pattern rules exist.
+pub struct ResourceList {
+    /// Parsed rules (malformed/empty entries are skipped).
+    pub rules: Vec<ResourceRule>
+    /// True when at least one rule is `Namespace` or `Pattern` (needs registry ID string matching).
+    pub has_name_rules: bool
+}
+
+/// Compact metadata parsed from a canonical `ns:path` or `ns:path[k=v,...]` block-state name.
+@derive(Copy, Eq)
+pub struct ParsedBlockState {
+    /// Byte length of the base `ns:path` prefix (before `[` or end of string).
+    pub base_len: u64
+    /// `xxh64` of the base `ns:path` prefix.
+    pub base_hash: u64
+    /// True when `distance=<n>` property is present.
+    pub has_distance: bool
+    /// Parsed `distance` value (`0..=255`).
+    pub distance: u8
+    /// True when `persistent=true|false` property is present.
+    pub has_persistent: bool
+    /// Parsed `persistent` value.
+    pub persistent: bool
+    /// True when `waterlogged=true` is present.
+    pub waterlogged: bool
+    /// True when `chops=<1..7>` is present.
+    pub has_chops: bool
+    /// Parsed `chops` value (`1..=7`).
+    pub chops: u8
+    /// Axis property: `0` = `x`, `1` = `y` (default), `2` = `z`.
+    pub axis: u8
+    /// True when all 6 `PipeBlock` boolean properties (`down,east,north,south,up,west`) are present.
+    pub has_all_pipe_faces: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ns_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_path_byte(b: u8) -> bool {
+    is_ns_byte(b) || b == 47u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn all_ns_bytes(s: [u8]) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ns_byte(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn all_path_bytes(s: [u8]) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_path_byte(s[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_byte(s: [u8], target: u8, start: u64) -> Option<u64> {
+    let i: u64 = start
+    while i < s.len() {
+        if s[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `pat` is a syntactically valid pattern accepted by `regex_match_full`.
+@budget(max_heap_allocs: 0)
+pub fn regex_is_valid(pat: str) -> bool {
+    let p: [u8] = pat
+    if p.is_empty() || p.len() > REGEX_MAX_PATTERN_BYTES {
+        return false
+    }
+    let depth: u32 = 0u32
+    let i: u64 = 0u64
+    let can_quant: bool = false
+    while i < p.len() {
+        let c: u8 = p[i]
+        if c == 92u8 {
+            // Backslash escape requires a trailing byte.
+            if i + 1u64 >= p.len() {
+                return false
+            }
+            i += 2u64
+            can_quant = true
+        } else if c == 91u8 {
+            // Character class `[...]`.
+            let j: u64 = i + 1u64
+            if j < p.len() && p[j] == 94u8 {
+                j += 1u64
+            }
+            if j < p.len() && p[j] == 93u8 {
+                j += 1u64
+            }
+            let closed: bool = false
+            while j < p.len() {
+                if p[j] == 92u8 {
+                    if j + 1u64 >= p.len() {
+                        return false
+                    }
+                    j += 2u64
+                } else if p[j] == 93u8 {
+                    closed = true
+                    break
+                } else {
+                    j += 1u64
+                }
+            }
+            if !closed {
+                return false
+            }
+            i = j + 1u64
+            can_quant = true
+        } else if c == 40u8 {
+            depth += 1u32
+            if depth > REGEX_MAX_DEPTH {
+                return false
+            }
+            if i + 2u64 < p.len() && p[i + 1u64] == 63u8 && p[i + 2u64] == 58u8 {
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+            can_quant = false
+        } else if c == 41u8 {
+            if depth == 0u32 {
+                return false
+            }
+            depth -= 1u32
+            i += 1u64
+            can_quant = true
+        } else if c == 124u8 {
+            i += 1u64
+            can_quant = false
+        } else if c == 42u8 || c == 43u8 || c == 63u8 {
+            if !can_quant {
+                return false
+            }
+            i += 1u64
+            can_quant = false
+        } else {
+            i += 1u64
+            can_quant = true
+        }
+    }
+    depth == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_find_group_end(p: [u8], open_idx: u64, pend: u64) -> u64 {
+    let depth: u32 = 0u32
+    let i: u64 = open_idx
+    while i < pend {
+        let c: u8 = p[i]
+        if c == 92u8 {
+            i += 2u64
+        } else if c == 91u8 {
+            i = rx_find_class_end(p, i, pend) + 1u64
+        } else if c == 40u8 {
+            depth += 1u32
+            i += 1u64
+        } else if c == 41u8 {
+            depth -= 1u32
+            if depth == 0u32 {
+                return i
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    pend
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_find_class_end(p: [u8], open_idx: u64, pend: u64) -> u64 {
+    let j: u64 = open_idx + 1u64
+    if j < pend && p[j] == 94u8 {
+        j += 1u64
+    }
+    if j < pend && p[j] == 93u8 {
+        j += 1u64
+    }
+    while j < pend {
+        if p[j] == 92u8 {
+            j += 2u64
+        } else if p[j] == 93u8 {
+            return j
+        } else {
+            j += 1u64
+        }
+    }
+    pend
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_match_escape(esc: u8, ch: u8) -> bool {
+    if esc == 100u8 {
+        ch >= 48u8 && ch <= 57u8
+    } else if esc == 119u8 {
+        (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+    } else {
+        ch == esc
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_match_class(p: [u8], open_idx: u64, close_idx: u64, ch: u8) -> bool {
+    let j: u64 = open_idx + 1u64
+    let negate: bool = if j < close_idx && p[j] == 94u8 {
+        j += 1u64
+        true
+    } else {
+        false
+    }
+    let matched: bool = false
+    while j < close_idx {
+        let lo: u8 = if p[j] == 92u8 && j + 1u64 < close_idx {
+            let e: u8 = p[j + 1u64]
+            j += 2u64
+            if e == 100u8 || e == 119u8 {
+                if rx_match_escape(e, ch) {
+                    matched = true
+                    break
+                }
+                continue
+            }
+            e
+        } else {
+            let b: u8 = p[j]
+            j += 1u64
+            b
+        }
+        if j + 1u64 < close_idx && p[j] == 45u8 {
+            let hi: u8 = if p[j + 1u64] == 92u8 && j + 2u64 < close_idx {
+                let e: u8 = p[j + 2u64]
+                j += 3u64
+                e
+            } else {
+                let b: u8 = p[j + 1u64]
+                j += 2u64
+                b
+            }
+            if ch >= lo && ch <= hi {
+                matched = true
+                break
+            }
+        } else if ch == lo {
+            matched = true
+            break
+        }
+    }
+    if negate { !matched } else { matched }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_match_single_atom(p: [u8], astart: u64, aend: u64, ch: u8) -> bool {
+    let c: u8 = p[astart]
+    if c == 46u8 {
+        ch != 10u8 && ch != 13u8
+    } else if c == 92u8 && astart + 1u64 < aend {
+        rx_match_escape(p[astart + 1u64], ch)
+    } else if c == 91u8 {
+        rx_match_class(p, astart, aend - 1u64, ch)
+    } else {
+        ch == c
+    }
+}
+
+// Matches `p[pstart..pend]` (with top-level `|` alternation) against `t[ti..tend]` exactly.
+@budget(max_heap_allocs: 0)
+priv fn rx_match_alt(
+    p: [u8],
+    pstart: u64,
+    pend: u64,
+    t: [u8],
+    ti: u64,
+    tend: u64,
+    depth: u32,
+    mut steps: u32,
+) -> bool {
+    if steps >= REGEX_MAX_STEPS || depth > REGEX_MAX_DEPTH {
+        return false
+    }
+    steps += 1u32
+    let seg_start: u64 = pstart
+    let i: u64 = pstart
+    let gdepth: u32 = 0u32
+    while i < pend {
+        let c: u8 = p[i]
+        if c == 92u8 {
+            i += 2u64
+        } else if c == 91u8 {
+            i = rx_find_class_end(p, i, pend) + 1u64
+        } else if c == 40u8 {
+            gdepth += 1u32
+            i += 1u64
+        } else if c == 41u8 {
+            if gdepth > 0u32 { gdepth -= 1u32 }
+            i += 1u64
+        } else if c == 124u8 && gdepth == 0u32 {
+            if rx_match_seq(p, seg_start, i, t, ti, tend, depth + 1u32, mut steps) {
+                return true
+            }
+            seg_start = i + 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    rx_match_seq(p, seg_start, pend, t, ti, tend, depth + 1u32, mut steps)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_match_seq(
+    p: [u8],
+    pstart: u64,
+    pend: u64,
+    t: [u8],
+    ti: u64,
+    tend: u64,
+    depth: u32,
+    mut steps: u32,
+) -> bool {
+    let pi: u64 = pstart
+    let cur: u64 = ti
+    while pi < pend {
+        if steps >= REGEX_MAX_STEPS || depth > REGEX_MAX_DEPTH {
+            return false
+        }
+        steps += 1u32
+        let c: u8 = p[pi]
+        let is_group: bool = c == 40u8
+        let aend: u64 = if is_group {
+            rx_find_group_end(p, pi, pend) + 1u64
+        } else if c == 91u8 {
+            rx_find_class_end(p, pi, pend) + 1u64
+        } else if c == 92u8 {
+            pi + 2u64
+        } else {
+            pi + 1u64
+        }
+        if aend > pend {
+            return false
+        }
+        let quant: u8 = if aend < pend && (p[aend] == 42u8 || p[aend] == 43u8 || p[aend] == 63u8) {
+            p[aend]
+        } else {
+            0u8
+        }
+        let next_pi: u64 = if quant != 0u8 { aend + 1u64 } else { aend }
+
+        if !is_group {
+            if quant == 0u8 {
+                if cur >= tend || !rx_match_single_atom(p, pi, aend, t[cur]) {
+                    return false
+                }
+                cur += 1u64
+                pi = next_pi
+            } else if quant == 63u8 {
+                // `?`: try 1 then 0.
+                if cur < tend && rx_match_single_atom(p, pi, aend, t[cur]) {
+                    if rx_match_seq(p, next_pi, pend, t, cur + 1u64, tend, depth + 1u32, mut steps) {
+                        return true
+                    }
+                }
+                pi = next_pi
+            } else {
+                // `*` (min 0) or `+` (min 1): greedy scan then backtrack.
+                let min_k: u64 = if quant == 43u8 { 1u64 } else { 0u64 }
+                let max_end: u64 = cur
+                while max_end < tend && rx_match_single_atom(p, pi, aend, t[max_end]) {
+                    max_end += 1u64
+                }
+                if max_end - cur < min_k {
+                    return false
+                }
+                if next_pi == pend {
+                    return max_end == tend
+                }
+                let try_pos: u64 = max_end
+                let min_pos: u64 = cur + min_k
+                while true {
+                    if rx_match_seq(p, next_pi, pend, t, try_pos, tend, depth + 1u32, mut steps) {
+                        return true
+                    }
+                    if steps >= REGEX_MAX_STEPS || try_pos == min_pos {
+                        break
+                    }
+                    try_pos -= 1u64
+                }
+                return false
+            }
+        } else {
+            let gstart: u64 = if pi + 2u64 < aend && p[pi + 1u64] == 63u8 && p[pi + 2u64] == 58u8 {
+                pi + 3u64
+            } else {
+                pi + 1u64
+            }
+            let gend: u64 = aend - 1u64
+            if quant == 0u8 {
+                return rx_match_group_once_then(p, gstart, gend, next_pi, pend, t, cur, tend, depth, mut steps)
+            } else if quant == 63u8 {
+                if rx_match_group_once_then(p, gstart, gend, next_pi, pend, t, cur, tend, depth, mut steps) {
+                    return true
+                }
+                pi = next_pi
+            } else {
+                let min_rep: u32 = if quant == 43u8 { 1u32 } else { 0u32 }
+                return rx_match_group_rep(p, gstart, gend, next_pi, pend, t, cur, tend, min_rep, depth, mut steps)
+            }
+        }
+    }
+    cur == tend
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_match_group_once_then(
+    p: [u8],
+    gstart: u64,
+    gend: u64,
+    next_pi: u64,
+    pend: u64,
+    t: [u8],
+    cur: u64,
+    tend: u64,
+    depth: u32,
+    mut steps: u32,
+) -> bool {
+    let split: u64 = tend
+    while true {
+        if steps >= REGEX_MAX_STEPS {
+            return false
+        }
+        if rx_match_alt(p, gstart, gend, t, cur, split, depth + 1u32, mut steps) {
+            if rx_match_seq(p, next_pi, pend, t, split, tend, depth + 1u32, mut steps) {
+                return true
+            }
+        }
+        if split == cur {
+            break
+        }
+        split -= 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_match_group_rep(
+    p: [u8],
+    gstart: u64,
+    gend: u64,
+    next_pi: u64,
+    pend: u64,
+    t: [u8],
+    cur: u64,
+    tend: u64,
+    min_rep: u32,
+    depth: u32,
+    mut steps: u32,
+) -> bool {
+    if steps >= REGEX_MAX_STEPS || depth > REGEX_MAX_DEPTH {
+        return false
+    }
+    steps += 1u32
+    // Require strictly non-empty group matches on repetition to prevent infinite empty loops.
+    if cur < tend {
+        let split: u64 = tend
+        while split > cur {
+            if steps >= REGEX_MAX_STEPS {
+                return false
+            }
+            if rx_match_alt(p, gstart, gend, t, cur, split, depth + 1u32, mut steps) {
+                let next_min: u32 = if min_rep > 0u32 { min_rep - 1u32 } else { 0u32 }
+                if rx_match_group_rep(p, gstart, gend, next_pi, pend, t, split, tend, next_min, depth + 1u32, mut steps) {
+                    return true
+                }
+            }
+            split -= 1u64
+        }
+    }
+    if min_rep == 0u32 {
+        return rx_match_seq(p, next_pi, pend, t, cur, tend, depth + 1u32, mut steps)
+    }
+    // Allow a single empty match to satisfy `+` when the group itself matches empty.
+    if rx_match_alt(p, gstart, gend, t, cur, cur, depth + 1u32, mut steps) {
+        return rx_match_seq(p, next_pi, pend, t, cur, tend, depth + 1u32, mut steps)
+    }
+    false
+}
+
+/// Matches `pattern` against the entire `text` string with zero heap allocations and a strict step budget.
+@budget(max_heap_allocs: 0)
+pub fn regex_match_full(pattern: str, text: str) -> bool {
+    if !regex_is_valid(pattern) {
+        return false
+    }
+    let p: [u8] = pattern
+    let t: [u8] = text
+    let steps: u32 = 0u32
+    rx_match_alt(p, 0u64, p.len(), t, 0u64, t.len(), 0u32, mut steps)
+}
+
+/// Parses one upstream `ResourceIdentifier` string (`mod:id`, `id`, `#mod:tag`, `@mod`, or regex).
+pub fn parse_resource_rule(raw: str) -> Option<ResourceRule> {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > REGEX_MAX_PATTERN_BYTES {
+        return .None
+    }
+    let b: [u8] = trimmed
+    let first: u8 = b[0u64]
+    if first == 35u8 {
+        // `#namespace:path` or `#path`
+        let rest: [u8] = b[1u64..b.len()]
+        if find_byte(rest, 58u8, 0u64) is .Some(col) {
+            let ns: [u8] = rest[0u64..col]
+            let path: [u8] = rest[(col + 1u64)..rest.len()]
+            if all_ns_bytes(ns) && all_path_bytes(path) {
+                let full: str = trimmed[1u64..trimmed.len()].clone()
+                let h: u64 = marrow.channel_hash(full)
+                return .Some(ResourceRule { kind: .Tag, text: move full, hash: h })
+            }
+            return .None
+        }
+        if all_path_bytes(rest) {
+            let full: str = "minecraft:${trimmed[1u64..trimmed.len()]}"
+            let h: u64 = marrow.channel_hash(full)
+            return .Some(ResourceRule { kind: .Tag, text: move full, hash: h })
+        }
+        return .None
+    }
+    if first == 64u8 {
+        // `@namespace`
+        let rest: [u8] = b[1u64..b.len()]
+        if all_ns_bytes(rest) {
+            let ns: str = trimmed[1u64..trimmed.len()].clone()
+            return .Some(ResourceRule { kind: .Namespace, text: move ns, hash: 0u64 })
+        }
+        return .None
+    }
+    // Check plain `namespace:path` or bare `path` first.
+    if find_byte(b, 58u8, 0u64) is .Some(col) {
+        let ns: [u8] = b[0u64..col]
+        let path: [u8] = b[(col + 1u64)..b.len()]
+        if all_ns_bytes(ns) && all_path_bytes(path) {
+            let h: u64 = marrow.channel_hash(trimmed)
+            return .Some(ResourceRule { kind: .Single, text: move trimmed, hash: h })
+        }
+    } else if all_path_bytes(b) {
+        let full: str = "minecraft:$trimmed"
+        let h: u64 = marrow.channel_hash(full)
+        return .Some(ResourceRule { kind: .Single, text: move full, hash: h })
+    }
+    // Otherwise treat as a full-string regex pattern (matching upstream `ResourcePatternIdentifier`).
+    if regex_is_valid(trimmed) {
+        return .Some(ResourceRule { kind: .Pattern, text: move trimmed, hash: 0u64 })
+    }
+    .None
+}
+
+/// Creates an empty `ResourceList`.
+pub fn ResourceList.empty() -> ResourceList {
+    ResourceList {
+        rules: Vec.new<ResourceRule>()
+        has_name_rules: false
+    }
+}
+
+/// Parses a comma-separated list of `ResourceIdentifier` strings (capped at `MAX_RESOURCE_LIST_ENTRIES`).
+pub fn parse_resource_list(csv: str) -> ResourceList {
+    let out: ResourceList = ResourceList.empty()
+    if csv.is_empty() {
+        return out
+    }
+    let parts: Vec<str> = csv.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() && out.rules.len() < MAX_RESOURCE_LIST_ENTRIES {
+        if parse_resource_rule(parts[i]) is .Some(rule) {
+            if rule.kind == .Namespace || rule.kind == .Pattern {
+                out.has_name_rules = true
+            }
+            out.rules.push(move rule)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` when `id` (`"ns:path"`) matches any non-tag rule (`Single`, `Namespace`, `Pattern`).
+@budget(max_heap_allocs: 0)
+pub fn resource_list_matches_name(list: ResourceList, id: str, id_hash: u64) -> bool {
+    let b: [u8] = id
+    let col_opt: Option<u64> = find_byte(b, 58u8, 0u64)
+    let i: u64 = 0u64
+    while i < list.rules.len() {
+        let r_kind: ResourceIdKind = list.rules[i].kind
+        match r_kind {
+            .Single => {
+                if id_hash != 0u64 && list.rules[i].hash == id_hash {
+                    return true
+                }
+            },
+            .Namespace => {
+                if col_opt is .Some(col) {
+                    let ns: [u8] = b[0u64..col]
+                    let want: [u8] = list.rules[i].text
+                    if bytes_eq(ns, want) {
+                        return true
+                    }
+                }
+            },
+            .Pattern => {
+                if regex_match_full(list.rules[i].text, id) {
+                    return true
+                }
+            },
+            .Tag => {},
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `id_hash` matches any `Single` or `Tag` rule in `list` via `marrow.Data.tag_has`.
+pub fn resource_list_matches_hash_or_tag(list: ResourceList, id_hash: u64) -> bool needs { marrow.Data } {
+    if id_hash == 0u64 {
+        return false
+    }
+    let key: resource.ResourceKey = resource.key_from_bits(id_hash)
+    let i: u64 = 0u64
+    while i < list.rules.len() {
+        match list.rules[i].kind {
+            .Single => {
+                if list.rules[i].hash == id_hash {
+                    return true
+                }
+            },
+            .Tag => {
+                if marrow.Data.tag_has(list.rules[i].hash, key) {
+                    return true
+                }
+            },
+            .Namespace => {},
+            .Pattern => {},
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `id` (`"ns:path"`) matches any rule in `list` (including `Tag` via `marrow.Data`).
+pub fn resource_list_matches_full(list: ResourceList, id: str, id_hash: u64) -> bool needs { marrow.Data } {
+    if resource_list_matches_name(list, id, id_hash) {
+        return true
+    }
+    resource_list_matches_hash_or_tag(list, id_hash)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_small_u8(v: [u8]) -> Option<u8> {
+    if v.is_empty() || v.len() > 3u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < v.len() {
+        let c: u8 = v[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        acc = acc * 10u32 + (c - 48u8).to_u32()
+        i += 1u64
+    }
+    if acc > 255u32 { .None } else { .Some(acc.to_u8()) }
+}
+
+/// Validates that `name` is a clean `ns:path` or `ns:path[k=v,...]` block-state string (for save/net safety).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_state_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.is_empty() || b.len() > MAX_STATE_NAME_BYTES {
+        return false
+    }
+    let base_end: u64 = match find_byte(b, 91u8, 0u64) {
+        .Some(idx) => idx,
+        .None => b.len(),
+    }
+    let base: [u8] = b[0u64..base_end]
+    let .Some(col) = find_byte(base, 58u8, 0u64) else {
+        return false
+    }
+    if !all_ns_bytes(base[0u64..col]) || !all_path_bytes(base[(col + 1u64)..base_end]) {
+        return false
+    }
+    if base_end == b.len() {
+        return true
+    }
+    if b[b.len() - 1u64] != 93u8 || base_end + 1u64 >= b.len() - 1u64 {
+        return false
+    }
+    let i: u64 = base_end + 1u64
+    let end: u64 = b.len() - 1u64
+    while i < end {
+        let .Some(eq) = find_byte(b, 61u8, i) else { return false }
+        if eq == i || eq >= end { return false }
+        let comma: u64 = match find_byte(b, 44u8, eq + 1u64) {
+            .Some(ci) => if ci < end { ci } else { end },
+            .None => end,
+        }
+        if comma == eq + 1u64 { return false }
+        if !all_ns_bytes(b[i..eq]) || !all_ns_bytes(b[(eq + 1u64)..comma]) {
+            return false
+        }
+        if comma == end {
+            return true
+        }
+        i = comma + 1u64
+        if i >= end {
+            return false
+        }
+    }
+    false
+}
+
+/// Parses base ID and relevant properties (`distance`, `persistent`, `waterlogged`, `chops`, `axis`, pipe faces)
+/// from a canonical `ns:path` or `ns:path[k=v,...]` string with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn parse_block_state_name(name: str) -> ParsedBlockState {
+    let b: [u8] = name
+    let base_len: u64 = match find_byte(b, 91u8, 0u64) {
+        .Some(idx) => idx,
+        .None => b.len(),
+    }
+    let base_hash: u64 = if base_len > 0u64 {
+        prim.id_hash_full(b[0u64..base_len])
+    } else {
+        0u64
+    }
+    let out: ParsedBlockState = ParsedBlockState {
+        base_len
+        base_hash
+        has_distance: false
+        distance: 0u8
+        has_persistent: false
+        persistent: false
+        waterlogged: false
+        has_chops: false
+        chops: 0u8
+        axis: 1u8
+        has_all_pipe_faces: false
+    }
+    if base_len + 2u64 >= b.len() || b[b.len() - 1u64] != 93u8 {
+        return out
+    }
+    let pipe_mask: u8 = 0u8
+    let i: u64 = base_len + 1u64
+    let end: u64 = b.len() - 1u64
+    while i < end {
+        let comma: u64 = match find_byte(b, 44u8, i) {
+            .Some(ci) => if ci < end { ci } else { end },
+            .None => end,
+        }
+        if find_byte(b, 61u8, i) is .Some(eq) {
+            if eq < comma {
+                let k: [u8] = b[i..eq]
+                let v: [u8] = b[(eq + 1u64)..comma]
+                if bytes_eq(k, "distance") {
+                    if parse_small_u8(v) is .Some(d) {
+                        out.has_distance = true
+                        out.distance = d
+                    }
+                } else if bytes_eq(k, "persistent") {
+                    if bytes_eq(v, "true") {
+                        out.has_persistent = true
+                        out.persistent = true
+                    } else if bytes_eq(v, "false") {
+                        out.has_persistent = true
+                        out.persistent = false
+                    }
+                } else if bytes_eq(k, "waterlogged") {
+                    out.waterlogged = bytes_eq(v, "true")
+                } else if bytes_eq(k, "chops") {
+                    if parse_small_u8(v) is .Some(c) {
+                        if c >= 1u8 && c <= 7u8 {
+                            out.has_chops = true
+                            out.chops = c
+                        }
+                    }
+                } else if bytes_eq(k, "axis") {
+                    if bytes_eq(v, "x") { out.axis = 0u8 }
+                    else if bytes_eq(v, "y") { out.axis = 1u8 }
+                    else if bytes_eq(v, "z") { out.axis = 2u8 }
+                } else if bytes_eq(k, "down") {
+                    pipe_mask = pipe_mask | DIR_DOWN
+                } else if bytes_eq(k, "up") {
+                    pipe_mask = pipe_mask | DIR_UP
+                } else if bytes_eq(k, "north") {
+                    pipe_mask = pipe_mask | DIR_NORTH
+                } else if bytes_eq(k, "south") {
+                    pipe_mask = pipe_mask | DIR_SOUTH
+                } else if bytes_eq(k, "west") {
+                    pipe_mask = pipe_mask | DIR_WEST
+                } else if bytes_eq(k, "east") {
+                    pipe_mask = pipe_mask | DIR_EAST
+                }
+            }
+        }
+        i = comma + 1u64
+    }
+    out.has_all_pipe_faces = pipe_mask == DIR_ALL
+    out
+}
+
+/// Returns the vanilla `AxeItem.STRIPPABLES` target block ID for `base_id`, or `.None`.
+///
+/// Covers all Minecraft `26.4.1` strippable logs, woods, stems, hyphae, and bamboo block
+/// (including `pale_oak`, `cherry`, `mangrove`, `crimson`, `warped`).
+@budget(max_heap_allocs: 0)
+pub fn vanilla_stripped_block_id(base_id: str) -> Option<str> {
+    if base_id == "minecraft:oak_log" { return .Some("minecraft:stripped_oak_log") }
+    if base_id == "minecraft:oak_wood" { return .Some("minecraft:stripped_oak_wood") }
+    if base_id == "minecraft:spruce_log" { return .Some("minecraft:stripped_spruce_log") }
+    if base_id == "minecraft:spruce_wood" { return .Some("minecraft:stripped_spruce_wood") }
+    if base_id == "minecraft:birch_log" { return .Some("minecraft:stripped_birch_log") }
+    if base_id == "minecraft:birch_wood" { return .Some("minecraft:stripped_birch_wood") }
+    if base_id == "minecraft:jungle_log" { return .Some("minecraft:stripped_jungle_log") }
+    if base_id == "minecraft:jungle_wood" { return .Some("minecraft:stripped_jungle_wood") }
+    if base_id == "minecraft:acacia_log" { return .Some("minecraft:stripped_acacia_log") }
+    if base_id == "minecraft:acacia_wood" { return .Some("minecraft:stripped_acacia_wood") }
+    if base_id == "minecraft:dark_oak_log" { return .Some("minecraft:stripped_dark_oak_log") }
+    if base_id == "minecraft:dark_oak_wood" { return .Some("minecraft:stripped_dark_oak_wood") }
+    if base_id == "minecraft:mangrove_log" { return .Some("minecraft:stripped_mangrove_log") }
+    if base_id == "minecraft:mangrove_wood" { return .Some("minecraft:stripped_mangrove_wood") }
+    if base_id == "minecraft:cherry_log" { return .Some("minecraft:stripped_cherry_log") }
+    if base_id == "minecraft:cherry_wood" { return .Some("minecraft:stripped_cherry_wood") }
+    if base_id == "minecraft:pale_oak_log" { return .Some("minecraft:stripped_pale_oak_log") }
+    if base_id == "minecraft:pale_oak_wood" { return .Some("minecraft:stripped_pale_oak_wood") }
+    if base_id == "minecraft:crimson_stem" { return .Some("minecraft:stripped_crimson_stem") }
+    if base_id == "minecraft:crimson_hyphae" { return .Some("minecraft:stripped_crimson_hyphae") }
+    if base_id == "minecraft:warped_stem" { return .Some("minecraft:stripped_warped_stem") }
+    if base_id == "minecraft:warped_hyphae" { return .Some("minecraft:stripped_warped_hyphae") }
+    if base_id == "minecraft:bamboo_block" { return .Some("minecraft:stripped_bamboo_block") }
+    .None
+}
+
+/// Computes the visual stripped `BlockState` name for `state_name` (preserving `[props]`).
+///
+/// Mirrors upstream `ChopUtil.getStrippedState` + `HugeMushroomHandler.getStrippedState`:
+/// - Vanilla `AxeItem.STRIPPABLES` logs/woods/stems/hyphae/bamboo map to `stripped_*` with copied props.
+/// - Huge mushroom `PipeBlock` stems (all 6 face bools present) flip all 6 faces to `false` (pore texture).
+/// - Already-stripped blocks are returned unchanged.
+/// - Other `ns:path` blocks infer `ns:stripped_path` as a candidate when `infer_modded` is `true`
+///   (callers check `WorldRead.block_state_id` and fall back to `state_name` if absent).
+pub fn stripped_state_candidate(state_name: str, is_mushroom_log: bool, infer_modded: bool) -> str {
+    let parsed: ParsedBlockState = parse_block_state_name(state_name)
+    if parsed.base_len == 0u64 || parsed.base_len > state_name.len() {
+        return state_name.clone()
+    }
+    let base: str = state_name[0u64..parsed.base_len].clone()
+    let suffix: str = if parsed.base_len < state_name.len() {
+        state_name[parsed.base_len..state_name.len()].clone()
+    } else {
+        ""
+    }
+    if is_mushroom_log && parsed.has_all_pipe_faces {
+        return "$base[down=false,east=false,north=false,south=false,up=false,west=false]"
+    }
+    if vanilla_stripped_block_id(base) is .Some(stripped) {
+        return "$stripped$suffix"
+    }
+    if base.contains("stripped_") || base.ends_with("_stripped") {
+        return state_name.clone()
+    }
+    if infer_modded {
+        let bb: [u8] = base
+        if find_byte(bb, 58u8, 0u64) is .Some(col) {
+            let ns: str = base[0u64..col].clone()
+            let path: str = base[(col + 1u64)..base.len()].clone()
+            if ns != "minecraft" && !path.is_empty() {
+                return "$ns:stripped_$path$suffix"
+            }
+        }
+    }
+    state_name.clone()
+}

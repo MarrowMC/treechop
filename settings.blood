@@ -1,0 +1,470 @@
+namespace treechop
+
+// Per-player synced chop settings, server-authoritative `Permissions` bitmask,
+// and exact upstream `ClientRequestSettingsPacket` processing (`0.19.4`).
+//
+// Note: upstream `0.19.2` removed the separate `felling` setting and `INVERT_FELLING`
+// sneak mode. `SettingsField` in `0.19.4` has exactly 4 fields and `SneakBehavior`
+// has exactly 2 values (`NONE`, `INVERT_CHOPPING`).
+
+/// Number of `SettingsField` variants in upstream `0.19.4`.
+pub const SETTINGS_FIELD_COUNT: u8 = 4u8
+
+/// Effect of sneaking on chopping, matching upstream `SneakBehavior`.
+@derive(Copy, Eq)
+pub enum SneakBehavior {
+    /// Sneaking does not alter chopping behavior.
+    None
+    /// Sneaking inverts `choppingEnabled`.
+    InvertChopping
+}
+
+/// Per-player synced setting field, matching upstream `SettingsField`.
+@derive(Copy, Eq)
+pub enum SettingsField {
+    /// Whether chopping is enabled (default `true`).
+    Chopping
+    /// Whether sneaking inverts chopping (default `InvertChopping`).
+    SneakBehavior
+    /// Whether trees must have connected leaves to be chopped (default `true`).
+    TreesMustHaveLeaves
+    /// Whether chopping is allowed in Creative mode (default `false`).
+    ChopInCreativeMode
+}
+
+/// One `(field, value)` pair where `value` is `0` (`false`/`None`) or `1` (`true`/`InvertChopping`).
+@derive(Copy, Eq)
+pub struct Setting {
+    /// Setting field identifier.
+    pub field: SettingsField
+    /// Encoded value (`0` or `1`).
+    pub value: u8
+}
+
+/// Client-to-server settings request kind, matching upstream `ClientRequestSettingsPacket.Event`.
+@derive(Copy, Eq)
+pub enum RequestEvent {
+    /// Initial handshake sent on joining a world/server.
+    FirstTimeSync
+    /// Explicit user change from a hotkey or `ClientSettingsScreen`.
+    Request
+}
+
+/// Server-to-client confirmation outcome, matching upstream `ConfirmedSetting.Event`.
+@derive(Copy, Eq)
+pub enum ConfirmEvent {
+    /// Server accepted the requested value.
+    Accept
+    /// Server denied the requested value and reverted to the permitted default.
+    Deny
+    /// Silent confirmation (used for `FirstTimeSync`).
+    Silent
+}
+
+/// Server-confirmed `(setting, event)` entry.
+@derive(Copy, Eq)
+pub struct ConfirmedSetting {
+    /// Authoritative setting value stored on the server.
+    pub setting: Setting
+    /// Outcome of the request.
+    pub event: ConfirmEvent
+}
+
+/// Per-player chop settings, matching upstream `ChopSettings`.
+@derive(Copy, Eq)
+pub struct ChopSettings {
+    /// Whether chopping is enabled.
+    pub chopping_enabled: bool
+    /// Sneak modifier behavior.
+    pub sneak_behavior: SneakBehavior
+    /// Whether only trees with connected leaves are chopped.
+    pub trees_must_have_leaves: bool
+    /// Whether chopping works in Creative mode.
+    pub chop_in_creative_mode: bool
+}
+
+/// Server-side persisted per-player settings wrapper, matching upstream `SyncedChopData`.
+@derive(Copy, Eq)
+pub struct SyncedChopData {
+    /// Player's authoritative chop settings.
+    pub settings: ChopSettings
+    /// True after the player's first `FirstTimeSync` (or `Request`) has been applied.
+    pub is_synced: bool
+}
+
+/// Compact 8-bit server permission mask covering all 4 `SettingsField`s x 2 values.
+///
+/// Bit `(field_ord * 2) + value` is `1` when `(field, value)` is permitted.
+@derive(Copy, Eq)
+pub struct Permissions {
+    /// Bitmask of permitted `(field, value)` pairs (`0xFF` = all permitted).
+    pub mask: u8
+}
+
+/// All 8 `(field, value)` permissions enabled (upstream default).
+pub const PERMISSIONS_ALL: u8 = 0xFFu8
+
+/// Converts `SneakBehavior` to its wire/ordinal byte (`0` = `None`, `1` = `InvertChopping`).
+@budget(max_heap_allocs: 0)
+pub fn sneak_to_u8(sb: SneakBehavior) -> u8 {
+    match sb {
+        .None => 0u8,
+        .InvertChopping => 1u8,
+    }
+}
+
+/// Strictly decodes `SneakBehavior` from a byte (`0` or `1`).
+@budget(max_heap_allocs: 0)
+pub fn sneak_from_u8(v: u8) -> Option<SneakBehavior> {
+    match v {
+        0u8 => .Some(.None),
+        1u8 => .Some(.InvertChopping),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical uppercase config name for `SneakBehavior`.
+@budget(max_heap_allocs: 0)
+pub fn sneak_name(sb: SneakBehavior) -> str {
+    match sb {
+        .None => "NONE",
+        .InvertChopping => "INVERT_CHOPPING",
+    }
+}
+
+/// Parses `SneakBehavior` from a config string (case-insensitive ASCII).
+@budget(max_heap_allocs: 0)
+pub fn sneak_parse(s: str) -> Option<SneakBehavior> {
+    if ascii_eq_ignore_case(s, "NONE") {
+        .Some(.None)
+    } else if ascii_eq_ignore_case(s, "INVERT_CHOPPING") {
+        .Some(.InvertChopping)
+    } else {
+        .None
+    }
+}
+
+/// Cycles `SneakBehavior` between `None` and `InvertChopping`.
+@budget(max_heap_allocs: 0)
+pub fn sneak_cycle(sb: SneakBehavior) -> SneakBehavior {
+    match sb {
+        .None => .InvertChopping,
+        .InvertChopping => .None,
+    }
+}
+
+/// Returns `true` when `sb` inverts chopping for a player with `sneaking`.
+@budget(max_heap_allocs: 0)
+pub fn sneak_inverts_chopping(sb: SneakBehavior, sneaking: bool) -> bool {
+    match sb {
+        .None => false,
+        .InvertChopping => sneaking,
+    }
+}
+
+/// Converts `SettingsField` to its ordinal byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn field_to_u8(f: SettingsField) -> u8 {
+    match f {
+        .Chopping => 0u8,
+        .SneakBehavior => 1u8,
+        .TreesMustHaveLeaves => 2u8,
+        .ChopInCreativeMode => 3u8,
+    }
+}
+
+/// Strictly decodes `SettingsField` from its ordinal byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn field_from_u8(v: u8) -> Option<SettingsField> {
+    match v {
+        0u8 => .Some(.Chopping),
+        1u8 => .Some(.SneakBehavior),
+        2u8 => .Some(.TreesMustHaveLeaves),
+        3u8 => .Some(.ChopInCreativeMode),
+        _ => .None,
+    }
+}
+
+/// Returns the upstream `SettingsField.getConfigKey()` string.
+@budget(max_heap_allocs: 0)
+pub fn field_config_key(f: SettingsField) -> str {
+    match f {
+        .Chopping => "choppingEnabled",
+        .SneakBehavior => "sneakBehavior",
+        .TreesMustHaveLeaves => "treeMustHaveLeaves",
+        .ChopInCreativeMode => "chopInCreativeMode",
+    }
+}
+
+/// Returns the upstream translation key for `f`.
+@budget(max_heap_allocs: 0)
+pub fn field_lang_key(f: SettingsField) -> str {
+    match f {
+        .Chopping => "treechop.setting.chopping",
+        .SneakBehavior => "treechop.setting.sneak_behavior",
+        .TreesMustHaveLeaves => "treechop.setting.trees_must_have_leaves",
+        .ChopInCreativeMode => "treechop.setting.chop_in_creative_mode",
+    }
+}
+
+/// Returns the English fallback label for `f`.
+@budget(max_heap_allocs: 0)
+pub fn field_en_fallback(f: SettingsField) -> str {
+    match f {
+        .Chopping => "Chopping",
+        .SneakBehavior => "Sneak behavior",
+        .TreesMustHaveLeaves => "Only chopping trees with leaves",
+        .ChopInCreativeMode => "Chopping in creative mode",
+    }
+}
+
+/// Returns `true` when `value` is a legal encoded value (`0` or `1`) for `field`.
+@budget(max_heap_allocs: 0)
+pub fn setting_value_valid(_field: SettingsField, value: u8) -> bool {
+    value <= 1u8
+}
+
+/// Creates a boolean `Setting`.
+@budget(max_heap_allocs: 0)
+pub fn setting_bool(field: SettingsField, v: bool) -> Setting {
+    Setting { field, value: if v { 1u8 } else { 0u8 } }
+}
+
+/// Creates a `SneakBehavior` `Setting`.
+@budget(max_heap_allocs: 0)
+pub fn setting_sneak(sb: SneakBehavior) -> Setting {
+    Setting { field: .SneakBehavior, value: sneak_to_u8(sb) }
+}
+
+/// Returns upstream default `ChopSettings`.
+@budget(max_heap_allocs: 0)
+pub fn ChopSettings.defaults() -> ChopSettings {
+    ChopSettings {
+        chopping_enabled: true
+        sneak_behavior: .InvertChopping
+        trees_must_have_leaves: true
+        chop_in_creative_mode: false
+    }
+}
+
+/// Reads `field` from `s` as its encoded byte (`0` or `1`).
+@budget(max_heap_allocs: 0)
+pub fn ChopSettings.get_u8(s: ChopSettings, field: SettingsField) -> u8 {
+    match field {
+        .Chopping => if s.chopping_enabled { 1u8 } else { 0u8 },
+        .SneakBehavior => sneak_to_u8(s.sneak_behavior),
+        .TreesMustHaveLeaves => if s.trees_must_have_leaves { 1u8 } else { 0u8 },
+        .ChopInCreativeMode => if s.chop_in_creative_mode { 1u8 } else { 0u8 },
+    }
+}
+
+/// Returns the `Setting` for `field` in `s`.
+@budget(max_heap_allocs: 0)
+pub fn ChopSettings.get_setting(s: ChopSettings, field: SettingsField) -> Setting {
+    Setting { field, value: s.get_u8(field) }
+}
+
+/// Applies `setting` to `s` if valid, returning `true` when applied.
+@budget(max_heap_allocs: 0)
+pub fn ChopSettings.set_setting(mut s: ChopSettings, setting: Setting) -> bool {
+    if !setting_value_valid(setting.field, setting.value) {
+        return false
+    }
+    match setting.field {
+        .Chopping => { s.chopping_enabled = setting.value == 1u8 },
+        .SneakBehavior => {
+            s.sneak_behavior = if setting.value == 1u8 { .InvertChopping } else { .None }
+        },
+        .TreesMustHaveLeaves => { s.trees_must_have_leaves = setting.value == 1u8 },
+        .ChopInCreativeMode => { s.chop_in_creative_mode = setting.value == 1u8 },
+    }
+    true
+}
+
+/// Returns all 4 settings in canonical `SettingsField` ordinal order.
+@budget(max_heap_allocs: 0)
+pub fn ChopSettings.all(s: ChopSettings) -> [Setting; 4] {
+    [
+        s.get_setting(.Chopping),
+        s.get_setting(.SneakBehavior),
+        s.get_setting(.TreesMustHaveLeaves),
+        s.get_setting(.ChopInCreativeMode),
+    ]
+}
+
+/// Returns `Permissions` with all 8 `(field, value)` pairs allowed.
+@budget(max_heap_allocs: 0)
+pub fn Permissions.all() -> Permissions {
+    Permissions { mask: PERMISSIONS_ALL }
+}
+
+/// Returns `Permissions` with no pairs allowed (fail-closed initial client state before sync).
+@budget(max_heap_allocs: 0)
+pub fn Permissions.none() -> Permissions {
+    Permissions { mask: 0u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn perm_bit(field: SettingsField, value: u8) -> u8 {
+    if value > 1u8 {
+        return 0u8
+    }
+    1u8 << (field_to_u8(field) * 2u8 + value)
+}
+
+/// Returns `true` when `(field, value)` is permitted.
+@budget(max_heap_allocs: 0)
+pub fn Permissions.is_permitted(p: Permissions, field: SettingsField, value: u8) -> bool {
+    let bit: u8 = perm_bit(field, value)
+    bit != 0u8 && (p.mask & bit) != 0u8
+}
+
+/// Sets whether `(field, value)` is permitted.
+@budget(max_heap_allocs: 0)
+pub fn Permissions.set(mut p: Permissions, field: SettingsField, value: u8, allowed: bool) {
+    let bit: u8 = perm_bit(field, value)
+    if bit == 0u8 {
+        return
+    }
+    if allowed {
+        p.mask = p.mask | bit
+    } else {
+        p.mask = p.mask & (0xFFu8 ^ bit)
+    }
+}
+
+/// Computes `ConfigHandler.defaultChopSettings`, clamping any forbidden default to the first permitted value.
+@budget(max_heap_allocs: 0)
+pub fn default_settings_for_permissions(perms: Permissions) -> ChopSettings {
+    let out: ChopSettings = ChopSettings.defaults()
+    let fields: [SettingsField; 4] = [
+        .Chopping,
+        .SneakBehavior,
+        .TreesMustHaveLeaves,
+        .ChopInCreativeMode,
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let f: SettingsField = fields[i]
+        let cur: u8 = out.get_u8(f)
+        if !perms.is_permitted(f, cur) {
+            let alt: u8 = if cur == 0u8 { 1u8 } else { 0u8 }
+            if perms.is_permitted(f, alt) {
+                let _: bool = out.set_setting(Setting { field: f, value: alt })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Evaluates upstream `ChopUtil.playerWantsToChop`.
+@budget(max_heap_allocs: 0)
+pub fn player_wants_to_chop(
+    mod_enabled: bool,
+    is_creative: bool,
+    is_sneaking: bool,
+    settings: ChopSettings,
+) -> bool {
+    if !mod_enabled {
+        return false
+    }
+    if is_creative && !settings.chop_in_creative_mode {
+        return false
+    }
+    let invert: bool = sneak_inverts_chopping(settings.sneak_behavior, is_sneaking)
+    settings.chopping_enabled != invert
+}
+
+/// Fixed-capacity result of `process_settings_request` (at most 4 confirmed settings, zero heap allocs).
+@derive(Copy, Eq)
+pub struct ConfirmBatch {
+    /// Confirmed entries (`0..count` are valid).
+    pub items: [ConfirmedSetting; 4]
+    /// Number of valid entries (`0..=4`).
+    pub count: u8
+    /// True when the server should also reply with `ServerPermissionsPacket`.
+    pub send_permissions: bool
+}
+
+/// Applies a validated `ClientRequestSettingsPacket` against `data` under server `perms`.
+///
+/// Mirrors upstream `ClientRequestSettingsPacket.processSettingsRequest`:
+/// - On `FirstTimeSync` when `data.is_synced` is already `true`, re-validates and returns the
+///   server's stored settings instead of letting the client overwrite them.
+/// - Forbidden values are rejected and reverted to `default_settings_for_permissions(perms)`
+///   with `ConfirmEvent.Deny` (or `Silent` during `FirstTimeSync`).
+@budget(max_heap_allocs: 0)
+pub fn process_settings_request(
+    mut data: SyncedChopData,
+    perms: Permissions,
+    req_event: RequestEvent,
+    requested: [Setting],
+) -> ConfirmBatch {
+    let defaults: ChopSettings = default_settings_for_permissions(perms)
+    let empty_cs: ConfirmedSetting = ConfirmedSetting {
+        setting: Setting { field: .Chopping, value: 0u8 }
+        event: .Silent
+    }
+    let items: [ConfirmedSetting; 4] = [empty_cs, empty_cs, empty_cs, empty_cs]
+    let use_saved: bool = req_event == .FirstTimeSync && data.is_synced
+    let saved_all: [Setting; 4] = data.settings.all()
+    let total: u64 = if use_saved {
+        4u64
+    } else if requested.len() > 4u64 {
+        4u64
+    } else {
+        requested.len()
+    }
+    let out_count: u8 = 0u8
+    let i: u64 = 0u64
+    while i < total {
+        let req: Setting = if use_saved { saved_all[i] } else { requested[i] }
+        if setting_value_valid(req.field, req.value) {
+            let ev: ConfirmEvent = if perms.is_permitted(req.field, req.value) {
+                let _: bool = data.settings.set_setting(req)
+                .Accept
+            } else {
+                let def_s: Setting = defaults.get_setting(req.field)
+                let _: bool = data.settings.set_setting(def_s)
+                .Deny
+            }
+            let final_ev: ConfirmEvent = if req_event == .FirstTimeSync { .Silent } else { ev }
+            items[out_count.to_u64()] = ConfirmedSetting {
+                setting: data.settings.get_setting(req.field)
+                event: final_ev
+            }
+            out_count += 1u8
+        }
+        i += 1u64
+    }
+    if !data.is_synced {
+        data.is_synced = true
+    }
+    ConfirmBatch {
+        items
+        count: out_count
+        send_permissions: req_event == .FirstTimeSync
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive equality check.
+@budget(max_heap_allocs: 0)
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

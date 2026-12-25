@@ -1,0 +1,1437 @@
+namespace treechop
+
+// Exact upstream `LazyTreeData` + `TreeDetectorBuilder` + `FloodFillImpl`
+// implemented as a pure, non-recursive, generation-stamped pull/feed state
+// machine (`DetectScratch`).
+//
+// Why a pull/feed state machine:
+// - The exact same algorithm runs against `GridWorld` (pure unit tests and
+//   `@budget(max_heap_allocs: 0)` checks), `marrow.SimHost`, and live
+//   `marrow.WorldRead` + `marrow.Data` + `mut BlockClassCache` with zero
+//   duplicated BFS logic and zero closure/effect restrictions.
+// - Pre-allocated heap buffers + `O(1)` generation-stamp resets yield zero
+//   heap allocations in the steady state and a tiny stack frame.
+
+/// Sampled block snapshot fed into `DetectScratch` for one `BlockPos3`.
+@derive(Copy, Eq)
+pub struct BlockSample {
+    /// Runtime `BlockState` ID (`0` for air).
+    pub state_id: u32
+    /// Classification of the current block at the queried position.
+    pub cls: BlockClass
+    /// Classification of `original_state` when `cls` is `chopped_log`, else `cls`.
+    pub orig_cls: BlockClass
+    /// Current chop count (`0` when unchopped).
+    pub chops: u8
+    /// Maximum non-destructive chops (`7` default for choppable blocks, `0` otherwise).
+    pub max_chops: u8
+    /// Support factor contributed to tree mass (`1.0` default).
+    pub support: f64
+}
+
+/// Returns a `BlockSample` for air.
+@budget(max_heap_allocs: 0)
+pub fn block_sample_air() -> BlockSample {
+    let air: BlockClass = block_class_air()
+    BlockSample {
+        state_id: 0u32
+        cls: air
+        orig_cls: air
+        chops: 0u8
+        max_chops: 0u8
+        support: 0.0f64
+    }
+}
+
+/// Leaf-expansion strategy matching upstream `TreeDetectorBuilder.LeavesStrategy`.
+@derive(Copy, Eq)
+pub enum LeavesStrategy {
+    /// Uses `LeavesBlock.DISTANCE` when present to avoid pulling in neighboring canopies.
+    Smart
+    /// Pure shortest-path BFS up to `max_leaves_distance`.
+    ShortestPath
+}
+
+/// Neighbor stencil used when expanding leaves.
+@derive(Copy, Eq)
+pub enum LeafScannerKind {
+    /// 6 cardinal neighbors (`BlockNeighbors.ADJACENTS`).
+    Adjacents6
+    /// 14 neighbors (`BlockNeighbors.ADJACENTS_AND_BELOW`, huge mushrooms).
+    AdjacentsAndBelow14
+    /// 26 neighbors (`BlockNeighbors.ADJACENTS_AND_DIAGONALS`, problematic leaves).
+    All26
+}
+
+/// Concrete parameters for one of the 4 upstream `TreeDetectorBuilder` profiles.
+@derive(Copy, Eq)
+pub struct DetectorProfile {
+    /// Detector kind (selects log and leaf matchers).
+    pub kind: DetectorKind
+    /// Leaf neighbor stencil.
+    pub leaf_scanner: LeafScannerKind
+    /// Leaf expansion strategy.
+    pub leaves_strategy: LeavesStrategy
+    /// Maximum detected log blocks (`1..=8096`).
+    pub max_logs: u32
+    /// Maximum detected leaf blocks (`0..=8096`).
+    pub max_leaves: u32
+    /// Maximum leaf distance from trunk (`0..=16`).
+    pub max_leaves_distance: u32
+}
+
+/// Builds the `DetectorProfile` for `kind` using `cfg` (matches upstream `TreeChop.initUsingAPI`).
+@budget(max_heap_allocs: 0)
+pub fn detector_profile_for(kind: DetectorKind, cfg: CommonConfig) -> DetectorProfile {
+    let max_logs: u32 = if cfg.max_tree_blocks == 0u32 {
+        1u32
+    } else if cfg.max_tree_blocks > MAX_CONFIG_BLOCKS {
+        MAX_CONFIG_BLOCKS
+    } else {
+        cfg.max_tree_blocks
+    }
+    let max_leaves: u32 = if cfg.max_leaves_blocks > MAX_CONFIG_BLOCKS {
+        MAX_CONFIG_BLOCKS
+    } else {
+        cfg.max_leaves_blocks
+    }
+    match kind {
+        .Default => DetectorProfile {
+            kind: .Default
+            leaf_scanner: .Adjacents6
+            leaves_strategy: .Smart
+            max_logs
+            max_leaves
+            max_leaves_distance: if cfg.max_break_leaves_distance > MAX_CONFIG_LEAVES_DIST {
+                MAX_CONFIG_LEAVES_DIST
+            } else {
+                cfg.max_break_leaves_distance
+            }
+        },
+        .HugeMushroom => DetectorProfile {
+            kind: .HugeMushroom
+            leaf_scanner: .AdjacentsAndBelow14
+            leaves_strategy: .Smart
+            max_logs
+            max_leaves
+            max_leaves_distance: 5u32
+        },
+        .HugeFungus => DetectorProfile {
+            kind: .HugeFungus
+            leaf_scanner: .Adjacents6
+            leaves_strategy: .Smart
+            max_logs
+            max_leaves
+            max_leaves_distance: 6u32
+        },
+        .ProblematicLeaves => DetectorProfile {
+            kind: .ProblematicLeaves
+            leaf_scanner: .All26
+            leaves_strategy: .ShortestPath
+            max_logs
+            max_leaves
+            max_leaves_distance: 7u32
+        },
+    }
+}
+
+/// One planned chop increment on a single log block (matches upstream `Chop`).
+@derive(Copy, Eq)
+pub struct ChopEntry {
+    /// Block position to chop.
+    pub pos: BlockPos3
+    /// Number of chops to add (`>= 1`).
+    pub num_chops: u8
+}
+
+/// One discovered log-adjacent leaf with cached distance/persistence flags.
+@derive(Copy, Eq)
+pub struct SeedLeaf {
+    /// Leaf position.
+    pub pos: BlockPos3
+    /// True when `LeavesBlock.DISTANCE` is present.
+    pub has_distance: bool
+    /// `LeavesBlock.DISTANCE` value.
+    pub distance: u8
+    /// True when `persistent=true`.
+    pub persistent: bool
+}
+
+/// One entry in the deterministic binary min-heap.
+@derive(Copy, Eq)
+pub struct HeapNode {
+    /// Primary sort key (smaller pops first).
+    pub prio: i32
+    /// Monotonic insertion sequence for deterministic tie-breaking.
+    pub seq: u32
+    /// Block position.
+    pub pos: BlockPos3
+}
+
+/// Generation-stamped, open-addressed `BlockPos3` hash set with `O(1)` zero-alloc `clear()`.
+pub struct PosSet {
+    /// Slot keys (power-of-two length).
+    pub keys: Vec<BlockPos3>
+    /// Generation stamp per slot (`stamps[i] == gen` means occupied).
+    pub stamps: Vec<u32>
+    /// Bitmask `keys.len() - 1`.
+    pub mask: u64
+    /// Current active generation (`>= 1`).
+    pub gen: u32
+    /// Number of occupied slots in the current generation.
+    pub count: u64
+    /// Maximum allowed entries (~70% load factor so probing stays bounded and fast).
+    pub max_load: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_pow2_at_least(n: u64, min_cap: u64, max_cap: u64) -> u64 {
+    let want: u64 = if n < min_cap { min_cap } else if n > max_cap { max_cap } else { n }
+    let p: u64 = 16u64
+    while p < want && p < max_cap {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Allocates a `PosSet` sized to hold at least `expected` entries at `<= 70%` load.
+pub fn PosSet.with_capacity(expected: u64) -> PosSet {
+    let cap: u64 = next_pow2_at_least(expected * 2u64, 64u64, 65536u64)
+    PosSet {
+        keys: Vec.filled<BlockPos3>(cap, bpos(0i32, 0i32, 0i32))
+        stamps: Vec.filled<u32>(cap, 0u32)
+        mask: cap - 1u64
+        gen: 1u32
+        count: 0u64
+        max_load: (cap * 7u64) / 10u64
+    }
+}
+
+/// Clears the set in `O(1)` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PosSet.clear(mut s: PosSet) {
+    s.count = 0u64
+    if s.gen == 0xFFFF_FFFFu32 {
+        let i: u64 = 0u64
+        while i < s.stamps.len() {
+            s.stamps[i] = 0u32
+            i += 1u64
+        }
+        s.gen = 1u32
+    } else {
+        s.gen += 1u32
+    }
+}
+
+/// Returns `true` when `p` is in the set.
+@budget(max_heap_allocs: 0)
+pub fn PosSet.contains(s: PosSet, p: BlockPos3) -> bool {
+    if s.keys.is_empty() {
+        return false
+    }
+    let idx: u64 = bpos_hash(p) & s.mask
+    let probes: u64 = 0u64
+    let cap: u64 = s.keys.len()
+    while probes < cap {
+        if s.stamps[idx] != s.gen {
+            return false
+        }
+        if s.keys[idx] == p {
+            return true
+        }
+        idx = (idx + 1u64) & s.mask
+        probes += 1u64
+    }
+    false
+}
+
+/// Inserts `p` if absent and under `max_load`. Returns `true` iff newly inserted.
+@budget(max_heap_allocs: 0)
+pub fn PosSet.insert(mut s: PosSet, p: BlockPos3) -> bool {
+    if s.keys.is_empty() || s.count >= s.max_load {
+        return false
+    }
+    let idx: u64 = bpos_hash(p) & s.mask
+    let probes: u64 = 0u64
+    let cap: u64 = s.keys.len()
+    while probes < cap {
+        if s.stamps[idx] != s.gen {
+            s.stamps[idx] = s.gen
+            s.keys[idx] = p
+            s.count += 1u64
+            return true
+        }
+        if s.keys[idx] == p {
+            return false
+        }
+        idx = (idx + 1u64) & s.mask
+        probes += 1u64
+    }
+    false
+}
+
+/// Pre-allocated deterministic binary min-heap of `HeapNode`.
+pub struct PosHeap {
+    /// Fixed-capacity backing storage.
+    pub data: Vec<HeapNode>
+    /// Active element count (`0..=data.len()`).
+    pub len: u64
+    /// Monotonic sequence counter for deterministic tie-breaking.
+    pub next_seq: u32
+}
+
+/// Allocates a `PosHeap` with fixed capacity `cap`.
+pub fn PosHeap.with_capacity(cap: u64) -> PosHeap {
+    let c: u64 = if cap < 16u64 { 16u64 } else { cap }
+    let zero: HeapNode = HeapNode { prio: 0i32, seq: 0u32, pos: bpos(0i32, 0i32, 0i32) }
+    PosHeap {
+        data: Vec.filled<HeapNode>(c, zero)
+        len: 0u64
+        next_seq: 0u32
+    }
+}
+
+/// Clears the heap in `O(1)` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PosHeap.clear(mut h: PosHeap) {
+    h.len = 0u64
+    h.next_seq = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
+    if a.prio != b.prio {
+        a.prio < b.prio
+    } else {
+        a.seq < b.seq
+    }
+}
+
+/// Pushes `(prio, pos)` into the heap if capacity remains. Returns `true` if inserted.
+@budget(max_heap_allocs: 0)
+pub fn PosHeap.push(mut h: PosHeap, prio: i32, pos: BlockPos3) -> bool {
+    if h.len >= h.data.len() {
+        return false
+    }
+    let node: HeapNode = HeapNode { prio, seq: h.next_seq, pos }
+    h.next_seq = if h.next_seq == 0xFFFF_FFFFu32 { 0u32 } else { h.next_seq + 1u32 }
+    let i: u64 = h.len
+    h.data[i] = node
+    h.len += 1u64
+    while i > 0u64 {
+        let parent: u64 = (i - 1u64) / 2u64
+        if heap_less(h.data[i], h.data[parent]) {
+            let tmp: HeapNode = h.data[parent]
+            h.data[parent] = h.data[i]
+            h.data[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+    true
+}
+
+/// Pops the smallest `(prio, seq)` position from the heap, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn PosHeap.pop(mut h: PosHeap) -> Option<BlockPos3> {
+    if h.len == 0u64 {
+        return .None
+    }
+    let top: BlockPos3 = h.data[0u64].pos
+    h.len -= 1u64
+    if h.len > 0u64 {
+        h.data[0u64] = h.data[h.len]
+        let i: u64 = 0u64
+        while true {
+            let left: u64 = i * 2u64 + 1u64
+            if left >= h.len {
+                break
+            }
+            let right: u64 = left + 1u64
+            let best: u64 = if right < h.len && heap_less(h.data[right], h.data[left]) {
+                right
+            } else {
+                left
+            }
+            if heap_less(h.data[best], h.data[i]) {
+                let tmp: HeapNode = h.data[i]
+                h.data[i] = h.data[best]
+                h.data[best] = tmp
+                i = best
+            } else {
+                break
+            }
+        }
+    }
+    .Some(top)
+}
+
+/// Detection request mode.
+@derive(Copy, Eq)
+pub struct DetectOptions {
+    /// True when the caller requires connected leaves for `is_proper_tree`.
+    pub must_have_leaves: bool
+    /// Active `FellLeavesStrategy` (affects `canBeLil` 1-log tree rule).
+    pub fell_leaves_strategy: FellLeavesStrategy
+    /// Stop as soon as `is_proper_tree` is known (used by `ChopIndicator`).
+    pub quick_proper_only: bool
+    /// Expand and collect `leaves` after log discovery completes.
+    pub collect_leaves: bool
+    /// When `> 0`, allows early-stopping log expansion once `is_proper` is known and `mass` exceeds
+    /// what `base_chops + incoming_chops` can fell (`0` = always scan full tree up to `max_logs`).
+    pub incoming_chops_for_early_stop: i32
+}
+
+/// Internal phase of the `DetectScratch` pull/feed state machine.
+@derive(Copy, Eq)
+pub enum ScanPhase {
+    /// Idle / finished.
+    Done
+    /// Waiting to sample `origin`.
+    Origin
+    /// 26-neighbor flood over already-chopped blocks (`makeTreeBase`).
+    Base
+    /// 17-neighbor `HORIZONTAL_AND_ABOVE` priority flood ordered by `-y` (`LogFinder`).
+    Logs
+    /// Leaf BFS expansion (`forEachLeavesSmart` / `forEachLeavesDumb`).
+    Leaves
+    /// Sampling a popped candidate node during `plan_chops`.
+    ChopNode
+    /// Sampling W/N/E/S neighbors to evaluate `isBlockSurrounded` during `plan_chops`.
+    ChopSurround
+    /// Sampling 17 `HORIZONTAL_AND_ABOVE` neighbors to expand `plan_chops`.
+    ChopExpand
+}
+
+/// Summary result of a completed tree detection pass.
+@derive(Copy, Eq)
+pub struct DetectSummary {
+    /// True when `origin` was choppable and at least 1 log was found.
+    pub origin_choppable: bool
+    /// Selected detector profile.
+    pub profile: DetectorProfile
+    /// Number of logs discovered (`0..=max_logs`).
+    pub log_count: u64
+    /// Number of logs in the connected chopped base.
+    pub base_count: u64
+    /// Number of leaves collected (when `collect_leaves` was `true`).
+    pub leaf_count: u64
+    /// True when at least one matching leaf was found adjacent to the tree.
+    pub has_leaves: bool
+    /// Total existing chops across `base` (matches upstream `LazyTreeData.chops`).
+    pub base_chops: i32
+    /// Sum of `support` across discovered `logs`.
+    pub mass: f64
+    /// True when `isAProperTree(must_have_leaves)` holds.
+    pub is_proper: bool
+    /// True when log discovery stopped early (either `quick_proper_only` or not-ready-to-fell).
+    pub stopped_early: bool
+    /// True when `logs` hit `profile.max_logs`.
+    pub hit_log_cap: bool
+    /// True when `leaves` hit `profile.max_leaves`.
+    pub hit_leaf_cap: bool
+    /// Total world block queries issued.
+    pub probes: u64
+}
+
+/// Reusable, pre-allocated scratch workspace for tree detection and chop planning.
+pub struct DetectScratch {
+    /// Configured log capacity of the pre-allocated buffers.
+    pub cap_logs: u64
+    /// Configured leaf capacity of the pre-allocated buffers.
+    pub cap_leaves: u64
+    /// Set of discovered/queued log positions.
+    pub log_seen: PosSet
+    /// Set of discovered/emitted leaf positions.
+    pub leaf_seen: PosSet
+    /// Set of emitted leaf positions (distinct from `leaf_seen` during `SMART` seeding).
+    pub leaf_emitted: PosSet
+    /// Best-effort set of already-probed non-log positions to avoid redundant world reads.
+    pub probe_seen: PosSet
+    /// Priority queue for `Base`, `Logs`, and `PlanChops`.
+    pub heap: PosHeap
+    /// Connected chopped base (`0..base_len`).
+    pub base: Vec<BlockPos3>
+    /// Active length of `base`.
+    pub base_len: u64
+    /// Discovered logs (`0..logs_len`).
+    pub logs: Vec<BlockPos3>
+    /// Active length of `logs`.
+    pub logs_len: u64
+    /// Log-adjacent seed leaves (`0..first_leaves_len`).
+    pub first_leaves: Vec<SeedLeaf>
+    /// Active length of `first_leaves`.
+    pub first_leaves_len: u64
+    /// Collected leaves to break/decay (`0..leaves_len`).
+    pub leaves: Vec<BlockPos3>
+    /// Active length of `leaves`.
+    pub leaves_len: u64
+    /// Current leaf BFS frontier (`0..frontier_len`).
+    pub frontier: Vec<BlockPos3>
+    /// Active length of `frontier`.
+    pub frontier_len: u64
+    /// Next leaf BFS frontier (`0..next_frontier_len`).
+    pub next_frontier: Vec<BlockPos3>
+    /// Active length of `next_frontier`.
+    pub next_frontier_len: u64
+    /// Planned chop entries (`0..chops_len`).
+    pub chops_out: Vec<ChopEntry>
+    /// Active length of `chops_out`.
+    pub chops_len: u64
+
+    // --- State machine cursor fields ---
+    /// Current phase.
+    pub phase: ScanPhase
+    /// Origin block position.
+    pub origin: BlockPos3
+    /// Active options.
+    pub opts: DetectOptions
+    /// Active detector profile.
+    pub profile: DetectorProfile
+    /// Default config `max_tree_blocks` (captured at `begin`).
+    pub cfg_max_logs: u32
+    /// Default config `max_leaves_blocks` (captured at `begin`).
+    pub cfg_max_leaves: u32
+    /// Default config `max_break_leaves_distance` (captured at `begin`).
+    pub cfg_max_leaves_dist: u32
+    /// True when `origin` was choppable.
+    pub origin_choppable: bool
+    /// True when at least one leaf was seen.
+    pub has_leaves: bool
+    /// Total chops in `base`.
+    pub base_chops: i32
+    /// Sum of `support` in `logs`.
+    pub mass: f64
+    /// True when stopped early.
+    pub stopped_early: bool
+    /// True when `logs` hit `profile.max_logs`.
+    pub hit_log_cap: bool
+    /// True when `leaves` hit `profile.max_leaves`.
+    pub hit_leaf_cap: bool
+    /// Total block queries issued.
+    pub probes: u64
+    /// Hard upper bound on queries per scan (prevents hangs on pathological worlds).
+    pub max_probes: u64
+    /// Active node being expanded.
+    pub cur_node: BlockPos3
+    /// True when `cur_node` is valid.
+    pub has_cur: bool
+    /// Next neighbor index for `cur_node`.
+    pub nb_idx: u64
+    /// Currently awaited query position.
+    pub pending_pos: BlockPos3
+    /// True when `pending_pos` is awaiting `scan_feed`.
+    pub has_pending: bool
+    /// Current leaf BFS distance layer (`i`).
+    pub leaf_layer: u32
+    /// Highest leaf distance observed (`SMART` mode, clamped to `16`).
+    pub leaf_highest_dist: u32
+    /// Index into `frontier` during `Leaves`.
+    pub frontier_idx: u64
+    /// Target position for `plan_chops`.
+    pub chop_target: BlockPos3
+    /// Remaining chops to distribute in `plan_chops`.
+    pub chops_left: i32
+    /// Cached sample of `cur_node` during `ChopSurround`.
+    pub chop_cur_sample: BlockSample
+    /// Count of surrounding cardinal logs during `ChopSurround`.
+    pub chop_surround_logs: u8
+    /// Popped count during `plan_chops`.
+    pub chop_popped: u64
+    /// PRNG state updated during `plan_chops`.
+    pub rng: u64
+    /// `ChopCountParams` for optional early-stop check.
+    pub chop_params: ChopCountParams
+}
+
+/// Allocates a `DetectScratch` sized for up to `max_logs` logs and `max_leaves` leaves.
+pub fn DetectScratch.new(max_logs: u32, max_leaves: u32) -> DetectScratch {
+    let cl: u64 = if max_logs < 16u32 { 16u64 } else if max_logs > MAX_CONFIG_BLOCKS { MAX_CONFIG_BLOCKS.to_u64() } else { max_logs.to_u64() }
+    let cf: u64 = if max_leaves < 16u32 { 16u64 } else if max_leaves > MAX_CONFIG_BLOCKS { MAX_CONFIG_BLOCKS.to_u64() } else { max_leaves.to_u64() }
+    let zpos: BlockPos3 = bpos(0i32, 0i32, 0i32)
+    let zleaf: SeedLeaf = SeedLeaf { pos: zpos, has_distance: false, distance: 0u8, persistent: false }
+    let zchop: ChopEntry = ChopEntry { pos: zpos, num_chops: 0u8 }
+    let probe_cap: u64 = if cl * 4u64 > 16384u64 { 16384u64 } else { cl * 4u64 }
+    let def_prof: DetectorProfile = DetectorProfile {
+        kind: .Default
+        leaf_scanner: .Adjacents6
+        leaves_strategy: .Smart
+        max_logs: cl.to_u32()
+        max_leaves: cf.to_u32()
+        max_leaves_distance: 7u32
+    }
+    DetectScratch {
+        cap_logs: cl
+        cap_leaves: cf
+        log_seen: PosSet.with_capacity(cl + 16u64)
+        leaf_seen: PosSet.with_capacity(cf + 16u64)
+        leaf_emitted: PosSet.with_capacity(cf + 16u64)
+        probe_seen: PosSet.with_capacity(probe_cap)
+        heap: PosHeap.with_capacity(cl + 16u64)
+        base: Vec.filled<BlockPos3>(cl, zpos)
+        base_len: 0u64
+        logs: Vec.filled<BlockPos3>(cl, zpos)
+        logs_len: 0u64
+        first_leaves: Vec.filled<SeedLeaf>(cf, zleaf)
+        first_leaves_len: 0u64
+        leaves: Vec.filled<BlockPos3>(cf, zpos)
+        leaves_len: 0u64
+        frontier: Vec.filled<BlockPos3>(cf, zpos)
+        frontier_len: 0u64
+        next_frontier: Vec.filled<BlockPos3>(cf, zpos)
+        next_frontier_len: 0u64
+        chops_out: Vec.filled<ChopEntry>(cl, zchop)
+        chops_len: 0u64
+        phase: .Done
+        origin: zpos
+        opts: DetectOptions {
+            must_have_leaves: true
+            fell_leaves_strategy: .Decay
+            quick_proper_only: false
+            collect_leaves: false
+            incoming_chops_for_early_stop: 0i32
+        }
+        profile: def_prof
+        cfg_max_logs: cl.to_u32()
+        cfg_max_leaves: cf.to_u32()
+        cfg_max_leaves_dist: 7u32
+        origin_choppable: false
+        has_leaves: false
+        base_chops: 0i32
+        mass: 0.0f64
+        stopped_early: false
+        hit_log_cap: false
+        hit_leaf_cap: false
+        probes: 0u64
+        max_probes: (cl + cf) * 32u64 + 1024u64
+        cur_node: zpos
+        has_cur: false
+        nb_idx: 0u64
+        pending_pos: zpos
+        has_pending: false
+        leaf_layer: 0u32
+        leaf_highest_dist: 0u32
+        frontier_idx: 0u64
+        chop_target: zpos
+        chops_left: 0i32
+        chop_cur_sample: block_sample_air()
+        chop_surround_logs: 0u8
+        chop_popped: 0u64
+        rng: 0x5443_484F_5000_0001u64
+        chop_params: ChopCountParams.defaults()
+    }
+}
+
+/// Grows `sc` if `cfg` specifies larger `max_tree_blocks` or `max_leaves_blocks` than allocated.
+///
+/// Call on config reload (outside `@budget(max_heap_allocs: 0)` paths).
+pub fn scratch_ensure_capacity(mut sc: DetectScratch, max_logs: u32, max_leaves: u32) {
+    let want_l: u64 = if max_logs > MAX_CONFIG_BLOCKS { MAX_CONFIG_BLOCKS.to_u64() } else { max_logs.to_u64() }
+    let want_f: u64 = if max_leaves > MAX_CONFIG_BLOCKS { MAX_CONFIG_BLOCKS.to_u64() } else { max_leaves.to_u64() }
+    if want_l > sc.cap_logs || want_f > sc.cap_leaves {
+        let nl: u32 = if want_l > sc.cap_logs { want_l.to_u32() } else { sc.cap_logs.to_u32() }
+        let nf: u32 = if want_f > sc.cap_leaves { want_f.to_u32() } else { sc.cap_leaves.to_u32() }
+        sc = DetectScratch.new(nl, nf)
+    }
+}
+
+/// Evaluates upstream `AbstractTreeData.isAProperTree(mustHaveLeaves)`.
+@budget(max_heap_allocs: 0)
+pub fn is_proper_tree(
+    has_leaves: bool,
+    log_count: u64,
+    must_have_leaves: bool,
+    fell_leaves_strategy: FellLeavesStrategy,
+) -> bool {
+    let can_be_lil: bool = has_leaves && fell_leaves_strategy != .Ignore
+    let min_logs: u64 = if can_be_lil { 1u64 } else { 2u64 }
+    (has_leaves || !must_have_leaves) && log_count >= min_logs
+}
+
+@budget(max_heap_allocs: 0)
+priv fn profile_from_caps(kind: DetectorKind, max_logs: u32, max_leaves: u32, def_dist: u32) -> DetectorProfile {
+    match kind {
+        .Default => DetectorProfile {
+            kind: .Default
+            leaf_scanner: .Adjacents6
+            leaves_strategy: .Smart
+            max_logs
+            max_leaves
+            max_leaves_distance: if def_dist > MAX_CONFIG_LEAVES_DIST { MAX_CONFIG_LEAVES_DIST } else { def_dist }
+        },
+        .HugeMushroom => DetectorProfile {
+            kind: .HugeMushroom
+            leaf_scanner: .AdjacentsAndBelow14
+            leaves_strategy: .Smart
+            max_logs
+            max_leaves
+            max_leaves_distance: 5u32
+        },
+        .HugeFungus => DetectorProfile {
+            kind: .HugeFungus
+            leaf_scanner: .Adjacents6
+            leaves_strategy: .Smart
+            max_logs
+            max_leaves
+            max_leaves_distance: 6u32
+        },
+        .ProblematicLeaves => DetectorProfile {
+            kind: .ProblematicLeaves
+            leaf_scanner: .All26
+            leaves_strategy: .ShortestPath
+            max_logs
+            max_leaves
+            max_leaves_distance: 7u32
+        },
+    }
+}
+
+/// Starts a zero-allocation tree detection scan at `origin`.
+@budget(max_heap_allocs: 0)
+pub fn scan_begin(
+    mut sc: DetectScratch,
+    origin: BlockPos3,
+    max_logs: u32,
+    max_leaves: u32,
+    max_leaves_dist: u32,
+    chop_params: ChopCountParams,
+    opts: DetectOptions,
+) {
+    sc.log_seen.clear()
+    sc.leaf_seen.clear()
+    sc.leaf_emitted.clear()
+    sc.probe_seen.clear()
+    sc.heap.clear()
+    sc.base_len = 0u64
+    sc.logs_len = 0u64
+    sc.first_leaves_len = 0u64
+    sc.leaves_len = 0u64
+    sc.frontier_len = 0u64
+    sc.next_frontier_len = 0u64
+    sc.chops_len = 0u64
+
+    let ml: u32 = if max_logs == 0u32 {
+        1u32
+    } else if max_logs.to_u64() > sc.cap_logs {
+        sc.cap_logs.to_u32()
+    } else {
+        max_logs
+    }
+    let mf: u32 = if max_leaves.to_u64() > sc.cap_leaves {
+        sc.cap_leaves.to_u32()
+    } else {
+        max_leaves
+    }
+    sc.cfg_max_logs = ml
+    sc.cfg_max_leaves = mf
+    sc.cfg_max_leaves_dist = if max_leaves_dist > MAX_CONFIG_LEAVES_DIST { MAX_CONFIG_LEAVES_DIST } else { max_leaves_dist }
+    sc.profile = profile_from_caps(.Default, ml, mf, sc.cfg_max_leaves_dist)
+    sc.origin = origin
+    sc.opts = opts
+    sc.chop_params = chop_params
+    sc.origin_choppable = false
+    sc.has_leaves = false
+    sc.base_chops = 0i32
+    sc.mass = 0.0f64
+    sc.stopped_early = false
+    sc.hit_log_cap = false
+    sc.hit_leaf_cap = false
+    sc.probes = 0u64
+    sc.max_probes = (ml.to_u64() + mf.to_u64()) * 32u64 + 1024u64
+    sc.has_cur = false
+    sc.nb_idx = 0u64
+    sc.has_pending = false
+    sc.leaf_layer = 0u32
+    sc.leaf_highest_dist = 0u32
+    sc.frontier_idx = 0u64
+    sc.phase = .Origin
+}
+
+/// Starts a zero-allocation `LazyTreeData.chop(target, num_chops)` pass reusing `sc.base` and `sc.profile`
+/// from the most recent `scan_begin` run.
+@budget(max_heap_allocs: 0)
+pub fn chop_plan_begin(mut sc: DetectScratch, target: BlockPos3, num_chops: i32, rng_seed: u64) {
+    sc.chops_len = 0u64
+    sc.has_cur = false
+    sc.has_pending = false
+    sc.nb_idx = 0u64
+    sc.chop_target = target
+    sc.chops_left = num_chops
+    sc.chop_popped = 0u64
+    sc.chop_surround_logs = 0u8
+    sc.rng = rng_seed
+    if num_chops <= 0i32 || sc.base_len == 0u64 {
+        sc.phase = .Done
+        return
+    }
+    sc.log_seen.clear()
+    sc.probe_seen.clear()
+    sc.heap.clear()
+    sc.probes = 0u64
+    sc.max_probes = sc.profile.max_logs.to_u64() * 24u64 + 512u64
+    let i: u64 = 0u64
+    while i < sc.base_len {
+        let p: BlockPos3 = sc.base[i]
+        if sc.log_seen.insert(p) {
+            let jitter: i32 = rng_next_bound(mut sc.rng, 32u32).to_i32()
+            let prio: i32 = prim.sat_add_i32(prim.sat_mul_i32(manhattan_dist(target, p), 32i32), jitter)
+            let _: bool = sc.heap.push(prio, p)
+        }
+        i += 1u64
+    }
+    sc.phase = .ChopNode
+}
+
+@budget(max_heap_allocs: 0)
+priv fn neg_y_prio(y: i32) -> i32 {
+    if y == -2147483648i32 { 2147483647i32 } else { -y }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leaf_matches_exact_one(sl: SeedLeaf) -> bool {
+    !sl.has_distance || sl.distance == 1u8 || sl.persistent
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leaf_matches_at_least(bc: BlockClass, dist: u32) -> bool {
+    !bc.has(BC_HAS_DISTANCE) || bc.leaf_distance.to_u32() >= dist || bc.has(BC_PERSISTENT)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_leaf(mut sc: DetectScratch, p: BlockPos3) {
+    let max_f: u64 = sc.profile.max_leaves.to_u64()
+    if sc.leaves_len >= max_f {
+        sc.hit_leaf_cap = true
+        return
+    }
+    if sc.leaf_emitted.insert(p) {
+        sc.leaves[sc.leaves_len] = p
+        sc.leaves_len += 1u64
+        if sc.leaves_len >= max_f {
+            sc.hit_leaf_cap = true
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transition_base_to_logs(mut sc: DetectScratch) {
+    sc.log_seen.clear()
+    sc.probe_seen.clear()
+    sc.leaf_seen.clear()
+    sc.heap.clear()
+    sc.logs_len = 0u64
+    let i: u64 = 0u64
+    while i < sc.base_len {
+        let p: BlockPos3 = sc.base[i]
+        if sc.log_seen.insert(p) {
+            sc.logs[sc.logs_len] = p
+            sc.logs_len += 1u64
+            let _: bool = sc.heap.push(neg_y_prio(p.y), p)
+        }
+        i += 1u64
+    }
+    if sc.logs_len >= sc.profile.max_logs.to_u64() {
+        sc.hit_log_cap = true
+    }
+    sc.has_cur = false
+    sc.nb_idx = 0u64
+    sc.phase = .Logs
+}
+
+@budget(max_heap_allocs: 0)
+priv fn should_stop_logs_early(sc: DetectScratch) -> bool {
+    let proper: bool = is_proper_tree(
+        sc.has_leaves,
+        sc.logs_len,
+        sc.opts.must_have_leaves,
+        sc.opts.fell_leaves_strategy,
+    )
+    if sc.opts.quick_proper_only && proper {
+        return true
+    }
+    if sc.opts.incoming_chops_for_early_stop > 0i32 && !sc.opts.collect_leaves && proper {
+        let total_chops: i32 = prim.sat_add_i32(sc.base_chops, sc.opts.incoming_chops_for_early_stop)
+        let sup: i32 = if sc.mass <= 0.0f64 {
+            0i32
+        } else if sc.mass >= 1_000_000.0f64 {
+            1_000_000i32
+        } else {
+            std.f64.floor(sc.mass).to_i32()
+        }
+        if calculate_chops(sc.chop_params, sup) > total_chops {
+            return true
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transition_logs_to_leaves(mut sc: DetectScratch) {
+    if !sc.opts.collect_leaves
+        || sc.profile.max_leaves == 0u32
+        || sc.profile.max_leaves_distance == 0u32
+        || sc.first_leaves_len == 0u64
+    {
+        sc.phase = .Done
+        return
+    }
+    sc.leaf_emitted.clear()
+    sc.probe_seen.clear()
+    sc.frontier_len = 0u64
+    sc.next_frontier_len = 0u64
+    sc.frontier_idx = 0u64
+    sc.nb_idx = 0u64
+    sc.has_cur = false
+    let max_f: u64 = sc.profile.max_leaves.to_u64()
+
+    match sc.profile.leaves_strategy {
+        .Smart => {
+            let highest: u32 = sc.profile.max_leaves_distance
+            let i: u64 = 0u64
+            while i < sc.first_leaves_len {
+                let sl: SeedLeaf = sc.first_leaves[i]
+                if sl.has_distance && sl.distance.to_u32() > highest {
+                    let d: u32 = sl.distance.to_u32()
+                    highest = if d > MAX_CONFIG_LEAVES_DIST { MAX_CONFIG_LEAVES_DIST } else { d }
+                }
+                if leaf_matches_exact_one(sl) {
+                    emit_leaf(mut sc, sl.pos)
+                }
+                // Seed `frontier` with all `first_leaves` matching upstream `FloodFillImpl(firstLeaves, ...)`.
+                if sc.frontier_len < max_f {
+                    sc.frontier[sc.frontier_len] = sl.pos
+                    sc.frontier_len += 1u64
+                }
+                i += 1u64
+            }
+            sc.leaf_highest_dist = highest
+            if highest < 2u32 || sc.leaves_len >= max_f || sc.frontier_len == 0u64 {
+                sc.phase = .Done
+                return
+            }
+            // Emit remaining `first_leaves` with `distance >= 2` when entering layer 2 (matching upstream `fillOnce`).
+            let j: u64 = 0u64
+            while j < sc.first_leaves_len && sc.leaves_len < max_f {
+                let sl: SeedLeaf = sc.first_leaves[j]
+                if !sl.has_distance || sl.persistent || sl.distance >= 2u8 {
+                    emit_leaf(mut sc, sl.pos)
+                }
+                j += 1u64
+            }
+            if sc.leaves_len >= max_f {
+                sc.phase = .Done
+                return
+            }
+            sc.leaf_layer = 2u32
+            sc.phase = .Leaves
+        },
+        .ShortestPath => {
+            let i: u64 = 0u64
+            while i < sc.first_leaves_len {
+                let sl: SeedLeaf = sc.first_leaves[i]
+                emit_leaf(mut sc, sl.pos)
+                if sc.frontier_len < max_f {
+                    sc.frontier[sc.frontier_len] = sl.pos
+                    sc.frontier_len += 1u64
+                }
+                i += 1u64
+            }
+            if sc.profile.max_leaves_distance <= 1u32 || sc.leaves_len >= max_f || sc.frontier_len == 0u64 {
+                sc.phase = .Done
+                return
+            }
+            sc.leaf_layer = 1u32
+            sc.leaf_highest_dist = sc.profile.max_leaves_distance
+            sc.phase = .Leaves
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leaf_neighbor_count(kind: LeafScannerKind) -> u64 {
+    match kind {
+        .Adjacents6 => 6u64,
+        .AdjacentsAndBelow14 => 14u64,
+        .All26 => 26u64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leaf_neighbor_at(kind: LeafScannerKind, idx: u64) -> BlockPos3 {
+    match kind {
+        .Adjacents6 => neighbors_adjacents()[idx],
+        .AdjacentsAndBelow14 => neighbors_adjacents_and_below()[idx],
+        .All26 => neighbors_all_26()[idx],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cardinal_horiz_at(idx: u64) -> BlockPos3 {
+    match idx {
+        0u64 => bpos(-1i32, 0i32, 0i32),
+        1u64 => bpos(0i32, 0i32, -1i32),
+        2u64 => bpos(1i32, 0i32, 0i32),
+        _ => bpos(0i32, 0i32, 1i32),
+    }
+}
+
+/// Returns the next `BlockPos3` the caller must sample and pass to `scan_feed`, or `.None` when done.
+@budget(max_heap_allocs: 0)
+pub fn scan_next_query(mut sc: DetectScratch) -> Option<BlockPos3> {
+    if sc.has_pending {
+        return .Some(sc.pending_pos)
+    }
+    while sc.phase != .Done {
+        if sc.probes >= sc.max_probes {
+            sc.stopped_early = true
+            sc.phase = .Done
+            return .None
+        }
+        match sc.phase {
+            .Done => return .None,
+            .Origin => {
+                sc.pending_pos = sc.origin
+                sc.has_pending = true
+                sc.probes += 1u64
+                return .Some(sc.origin)
+            },
+            .Base => {
+                let nbs: [BlockPos3; 26] = neighbors_all_26()
+                while true {
+                    if sc.base_len >= sc.profile.max_logs.to_u64() {
+                        transition_base_to_logs(mut sc)
+                        break
+                    }
+                    if !sc.has_cur || sc.nb_idx >= 26u64 {
+                        if sc.heap.pop() is .Some(next_p) {
+                            sc.cur_node = next_p
+                            sc.has_cur = true
+                            sc.nb_idx = 0u64
+                        } else {
+                            transition_base_to_logs(mut sc)
+                            break
+                        }
+                    }
+                    let off: BlockPos3 = nbs[sc.nb_idx]
+                    sc.nb_idx += 1u64
+                    let nb: BlockPos3 = bpos_offset(sc.cur_node, off.x, off.y, off.z)
+                    if sc.log_seen.contains(nb) || sc.probe_seen.contains(nb) {
+                        continue
+                    }
+                    sc.pending_pos = nb
+                    sc.has_pending = true
+                    sc.probes += 1u64
+                    return .Some(nb)
+                }
+            },
+            .Logs => {
+                if should_stop_logs_early(sc) {
+                    sc.stopped_early = true
+                    sc.phase = .Done
+                    return .None
+                }
+                let nbs: [BlockPos3; 17] = neighbors_horizontal_and_above()
+                while true {
+                    if !sc.has_cur || sc.nb_idx >= 17u64 {
+                        if sc.heap.pop() is .Some(next_p) {
+                            sc.cur_node = next_p
+                            sc.has_cur = true
+                            sc.nb_idx = 0u64
+                        } else {
+                            transition_logs_to_leaves(mut sc)
+                            break
+                        }
+                    }
+                    let off: BlockPos3 = nbs[sc.nb_idx]
+                    sc.nb_idx += 1u64
+                    let nb: BlockPos3 = bpos_offset(sc.cur_node, off.x, off.y, off.z)
+                    if sc.log_seen.contains(nb) || sc.leaf_seen.contains(nb) || sc.probe_seen.contains(nb) {
+                        continue
+                    }
+                    sc.pending_pos = nb
+                    sc.has_pending = true
+                    sc.probes += 1u64
+                    return .Some(nb)
+                }
+            },
+            .Leaves => {
+                let max_f: u64 = sc.profile.max_leaves.to_u64()
+                if sc.leaves_len >= max_f {
+                    sc.hit_leaf_cap = true
+                    sc.phase = .Done
+                    return .None
+                }
+                let nb_cnt: u64 = leaf_neighbor_count(sc.profile.leaf_scanner)
+                while true {
+                    if sc.frontier_idx >= sc.frontier_len {
+                        // Advance to the next BFS layer.
+                        if sc.next_frontier_len == 0u64 {
+                            sc.phase = .Done
+                            return .None
+                        }
+                        let next_layer: u32 = sc.leaf_layer + 1u32
+                        let done_layers: bool = match sc.profile.leaves_strategy {
+                            .Smart => next_layer > sc.leaf_highest_dist,
+                            .ShortestPath => next_layer >= sc.leaf_highest_dist,
+                        }
+                        if done_layers {
+                            sc.phase = .Done
+                            return .None
+                        }
+                        let k: u64 = 0u64
+                        while k < sc.next_frontier_len {
+                            sc.frontier[k] = sc.next_frontier[k]
+                            k += 1u64
+                        }
+                        sc.frontier_len = sc.next_frontier_len
+                        sc.next_frontier_len = 0u64
+                        sc.frontier_idx = 0u64
+                        sc.nb_idx = 0u64
+                        sc.leaf_layer = next_layer
+                        // In SMART mode, a neighbor rejected at layer `i` could never pass layer `i+1`
+                        // because the threshold `d >= i` only increases, so keeping `probe_seen` is exact!
+                    }
+                    if sc.nb_idx >= nb_cnt {
+                        sc.frontier_idx += 1u64
+                        sc.nb_idx = 0u64
+                        continue
+                    }
+                    let base_p: BlockPos3 = sc.frontier[sc.frontier_idx]
+                    let off: BlockPos3 = leaf_neighbor_at(sc.profile.leaf_scanner, sc.nb_idx)
+                    sc.nb_idx += 1u64
+                    let nb: BlockPos3 = bpos_offset(base_p, off.x, off.y, off.z)
+                    if sc.leaf_seen.contains(nb) || sc.probe_seen.contains(nb) {
+                        continue
+                    }
+                    sc.pending_pos = nb
+                    sc.has_pending = true
+                    sc.probes += 1u64
+                    return .Some(nb)
+                }
+            },
+            .ChopNode => {
+                if sc.chops_left <= 0i32 || sc.chop_popped >= sc.profile.max_logs.to_u64() {
+                    sc.phase = .Done
+                    return .None
+                }
+                if sc.heap.pop() is .Some(next_p) {
+                    sc.chop_popped += 1u64
+                    sc.cur_node = next_p
+                    sc.has_cur = true
+                    sc.pending_pos = next_p
+                    sc.has_pending = true
+                    sc.probes += 1u64
+                    return .Some(next_p)
+                }
+                sc.phase = .Done
+                return .None
+            },
+            .ChopSurround => {
+                if sc.nb_idx >= 4u64 {
+                    finish_chop_candidate(mut sc, sc.chop_surround_logs == 4u8)
+                    continue
+                }
+                let off: BlockPos3 = cardinal_horiz_at(sc.nb_idx)
+                sc.nb_idx += 1u64
+                let nb: BlockPos3 = bpos_offset(sc.cur_node, off.x, off.y, off.z)
+                sc.pending_pos = nb
+                sc.has_pending = true
+                sc.probes += 1u64
+                return .Some(nb)
+            },
+            .ChopExpand => {
+                if sc.chops_left <= 0i32 {
+                    sc.phase = .Done
+                    return .None
+                }
+                let nbs: [BlockPos3; 17] = neighbors_horizontal_and_above()
+                while true {
+                    if sc.nb_idx >= 17u64 {
+                        sc.phase = .ChopNode
+                        break
+                    }
+                    let off: BlockPos3 = nbs[sc.nb_idx]
+                    sc.nb_idx += 1u64
+                    let nb: BlockPos3 = bpos_offset(sc.cur_node, off.x, off.y, off.z)
+                    if sc.log_seen.contains(nb) || sc.probe_seen.contains(nb) {
+                        continue
+                    }
+                    sc.pending_pos = nb
+                    sc.has_pending = true
+                    sc.probes += 1u64
+                    return .Some(nb)
+                }
+            },
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_chop_candidate(mut sc: DetectScratch, surrounded: bool) {
+    let s: BlockSample = sc.chop_cur_sample
+    let already_chopped: bool = s.cls.has(BC_CHOPPED_LOG)
+    if (already_chopped || !surrounded) && s.cls.is_choppable() && s.max_chops > s.chops {
+        let avail: i32 = (s.max_chops - s.chops).to_i32()
+        let take: i32 = if avail < sc.chops_left { avail } else { sc.chops_left }
+        if take > 0i32 && sc.chops_len < sc.chops_out.len() {
+            sc.chops_out[sc.chops_len] = ChopEntry {
+                pos: sc.cur_node
+                num_chops: take.to_u8()
+            }
+            sc.chops_len += 1u64
+            sc.chops_left -= take
+        }
+    }
+    if sc.chops_left <= 0i32 {
+        sc.phase = .Done
+    } else {
+        sc.nb_idx = 0u64
+        sc.phase = .ChopExpand
+    }
+}
+
+/// Feeds the sampled `BlockSample` for the position returned by the latest `scan_next_query`.
+@budget(max_heap_allocs: 0)
+pub fn scan_feed(mut sc: DetectScratch, s: BlockSample) {
+    if !sc.has_pending {
+        return
+    }
+    let pos: BlockPos3 = sc.pending_pos
+    sc.has_pending = false
+    match sc.phase {
+        .Done => {},
+        .Origin => {
+            if !s.cls.is_choppable() {
+                sc.phase = .Done
+                return
+            }
+            sc.origin_choppable = true
+            let dk: DetectorKind = s.orig_cls.detector_kind()
+            sc.profile = profile_from_caps(dk, sc.cfg_max_logs, sc.cfg_max_leaves, sc.cfg_max_leaves_dist)
+            let _: bool = sc.log_seen.insert(pos)
+            sc.base[0u64] = pos
+            sc.base_len = 1u64
+            sc.base_chops = s.chops.to_i32()
+            sc.mass = if std.f64.is_finite(s.support) && s.support >= 0.0f64 { s.support } else { 1.0f64 }
+            let _: bool = sc.heap.push(pos.y, pos)
+            sc.has_cur = false
+            sc.nb_idx = 0u64
+            sc.phase = .Base
+        },
+        .Base => {
+            if s.chops > 0u8 && s.cls.is_choppable() && sc.base_len < sc.profile.max_logs.to_u64() {
+                if sc.log_seen.insert(pos) {
+                    sc.base[sc.base_len] = pos
+                    sc.base_len += 1u64
+                    sc.base_chops = prim.sat_add_i32(sc.base_chops, s.chops.to_i32())
+                    let sup: f64 = if std.f64.is_finite(s.support) && s.support >= 0.0f64 { s.support } else { 1.0f64 }
+                    sc.mass += sup
+                    let _: bool = sc.heap.push(pos.y, pos)
+                }
+            } else {
+                let _: bool = sc.probe_seen.insert(pos)
+            }
+        },
+        .Logs => {
+            let is_leaf: bool = s.cls.matches_leaves(sc.profile.kind)
+            let is_log: bool = s.orig_cls.matches_log(sc.profile.kind)
+            if is_leaf {
+                sc.has_leaves = true
+                if sc.first_leaves_len < sc.profile.max_leaves.to_u64() {
+                    if sc.leaf_seen.insert(pos) {
+                        sc.first_leaves[sc.first_leaves_len] = SeedLeaf {
+                            pos
+                            has_distance: s.cls.has(BC_HAS_DISTANCE)
+                            distance: s.cls.leaf_distance
+                            persistent: s.cls.has(BC_PERSISTENT)
+                        }
+                        sc.first_leaves_len += 1u64
+                    }
+                }
+            }
+            if is_log {
+                if sc.logs_len < sc.profile.max_logs.to_u64() {
+                    if sc.log_seen.insert(pos) {
+                        sc.logs[sc.logs_len] = pos
+                        sc.logs_len += 1u64
+                        let sup: f64 = if std.f64.is_finite(s.support) && s.support >= 0.0f64 { s.support } else { 1.0f64 }
+                        sc.mass += sup
+                        let _: bool = sc.heap.push(neg_y_prio(pos.y), pos)
+                        if sc.logs_len >= sc.profile.max_logs.to_u64() {
+                            sc.hit_log_cap = true
+                        }
+                    }
+                } else {
+                    sc.hit_log_cap = true
+                }
+            } else if !is_leaf {
+                let _: bool = sc.probe_seen.insert(pos)
+            }
+        },
+        .Leaves => {
+            if !s.cls.matches_leaves(sc.profile.kind) {
+                let _: bool = sc.probe_seen.insert(pos)
+                return
+            }
+            let accept: bool = match sc.profile.leaves_strategy {
+                .Smart => {
+                    if s.cls.has(BC_HAS_DISTANCE) && s.cls.leaf_distance.to_u32() > sc.leaf_highest_dist {
+                        let d: u32 = s.cls.leaf_distance.to_u32()
+                        sc.leaf_highest_dist = if d > MAX_CONFIG_LEAVES_DIST { MAX_CONFIG_LEAVES_DIST } else { d }
+                    }
+                    leaf_matches_at_least(s.cls, sc.leaf_layer)
+                },
+                .ShortestPath => true,
+            }
+            if accept {
+                if sc.leaf_seen.insert(pos) {
+                    emit_leaf(mut sc, pos)
+                    if sc.next_frontier_len < sc.profile.max_leaves.to_u64() {
+                        sc.next_frontier[sc.next_frontier_len] = pos
+                        sc.next_frontier_len += 1u64
+                    }
+                }
+            } else {
+                let _: bool = sc.probe_seen.insert(pos)
+            }
+        },
+        .ChopNode => {
+            sc.chop_cur_sample = s
+            if s.cls.has(BC_CHOPPED_LOG) {
+                finish_chop_candidate(mut sc, false)
+            } else if !s.cls.is_choppable() {
+                finish_chop_candidate(mut sc, true)
+            } else {
+                sc.chop_surround_logs = 0u8
+                sc.nb_idx = 0u64
+                sc.phase = .ChopSurround
+            }
+        },
+        .ChopSurround => {
+            if s.cls.is_choppable() {
+                sc.chop_surround_logs += 1u8
+                if sc.nb_idx >= 4u64 {
+                    finish_chop_candidate(mut sc, sc.chop_surround_logs == 4u8)
+                }
+            } else {
+                // At least one cardinal horizontal neighbor is not a log -> not surrounded.
+                finish_chop_candidate(mut sc, false)
+            }
+        },
+        .ChopExpand => {
+            if s.orig_cls.matches_log(sc.profile.kind) {
+                if sc.log_seen.insert(pos) {
+                    let jitter: i32 = rng_next_bound(mut sc.rng, 32u32).to_i32()
+                    let prio: i32 = prim.sat_add_i32(
+                        prim.sat_mul_i32(manhattan_dist(sc.chop_target, pos), 32i32),
+                        jitter,
+                    )
+                    let _: bool = sc.heap.push(prio, pos)
+                }
+            } else {
+                let _: bool = sc.probe_seen.insert(pos)
+            }
+        },
+    }
+}
+
+/// Returns the `DetectSummary` for the latest completed `scan_begin` pass.
+@budget(max_heap_allocs: 0)
+pub fn scan_summary(sc: DetectScratch) -> DetectSummary {
+    DetectSummary {
+        origin_choppable: sc.origin_choppable
+        profile: sc.profile
+        log_count: sc.logs_len
+        base_count: sc.base_len
+        leaf_count: sc.leaves_len
+        has_leaves: sc.has_leaves
+        base_chops: sc.base_chops
+        mass: sc.mass
+        is_proper: sc.origin_choppable && is_proper_tree(
+            sc.has_leaves,
+            sc.logs_len,
+            sc.opts.must_have_leaves,
+            sc.opts.fell_leaves_strategy,
+        )
+        stopped_early: sc.stopped_early
+        hit_log_cap: sc.hit_log_cap
+        hit_leaf_cap: sc.hit_leaf_cap
+        probes: sc.probes
+    }
+}
+
+/// Single-block client-side `TreeCache` matching upstream `TreeCache.java`
+/// (and fixing upstream's cache-miss bug on unchopped logs).
+@derive(Copy, Eq)
+pub struct ClientTreeCache {
+    /// True when an entry is stored.
+    pub valid: bool
+    /// Cached dimension.
+    pub dim: i32
+    /// Cached block position.
+    pub pos: BlockPos3
+    /// Cached `state_id` at `pos`.
+    pub state_id: u32
+    /// Cached chop count at `pos`.
+    pub num_chops: u8
+    /// Cached `must_have_leaves` flag used when evaluating.
+    pub must_have_leaves: bool
+    /// Cached world/store/config invalidation epoch.
+    pub epoch: u64
+    /// Cached `is_proper` verdict.
+    pub is_proper: bool
+    /// Cached `base_chops`.
+    pub base_chops: i32
+    /// Cached `chops_needed` (`0` when only a quick proper-tree check ran).
+    pub chops_needed: i32
+}
+
+/// Creates an empty `ClientTreeCache`.
+@budget(max_heap_allocs: 0)
+pub fn ClientTreeCache.new() -> ClientTreeCache {
+    ClientTreeCache {
+        valid: false
+        dim: 0i32
+        pos: bpos(0i32, 0i32, 0i32)
+        state_id: 0u32
+        num_chops: 0u8
+        must_have_leaves: true
+        epoch: 0u64
+        is_proper: false
+        base_chops: 0i32
+        chops_needed: 0i32
+    }
+}
+
+/// Invalidates the cached entry without allocating.
+@budget(max_heap_allocs: 0)
+pub fn ClientTreeCache.invalidate(mut c: ClientTreeCache) {
+    c.valid = false
+}
+
+/// Returns the cached `is_proper` verdict if all cache keys match.
+@budget(max_heap_allocs: 0)
+pub fn ClientTreeCache.lookup(
+    c: ClientTreeCache,
+    dim: i32,
+    pos: BlockPos3,
+    state_id: u32,
+    num_chops: u8,
+    must_have_leaves: bool,
+    epoch: u64,
+) -> Option<bool> {
+    if c.valid
+        && c.dim == dim
+        && c.pos == pos
+        && c.state_id == state_id
+        && c.num_chops == num_chops
+        && c.must_have_leaves == must_have_leaves
+        && c.epoch == epoch
+    {
+        .Some(c.is_proper)
+    } else {
+        .None
+    }
+}

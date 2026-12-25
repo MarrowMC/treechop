@@ -1,0 +1,623 @@
+namespace treechop
+
+// Full `marrow.SimHost` integration tests exercising all 16 hooks:
+// chopping, waterlogging, tick guards, item blacklist/whitelist, persistence,
+// corrupt-save fail-closed, bounded multi-tick felling queue, Survival loot
+// fail-closed, server-authoritative `NetC2s`/`NetS2c` + rate-limiting,
+// `/treechop` command permissions, `ClientSettingsScreen`, and `ChopIndicator`.
+
+priv const ST_DIRT: u32 = 1u32
+priv const ST_BEDROCK: u32 = 2u32
+priv const ST_WATER: u32 = 3u32
+priv const ST_LAVA: u32 = 4u32
+priv const ST_OAK_LOG: u32 = 10u32
+priv const ST_BIRCH_LOG: u32 = 11u32
+priv const ST_OAK_LEAF_D1: u32 = 20u32
+priv const ST_OAK_LEAF_D2: u32 = 21u32
+priv const ST_OAK_LEAF_PERSIST: u32 = 22u32
+priv const ST_HARD_LOG: u32 = 23u32
+priv const ST_CL_BASE: u32 = 1000u32
+
+priv fn setup_treechop_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _: bool = marrow.sim_set_dimension_name(sim, 0i32, "minecraft:overworld")
+    let full: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let empty: [f32; 0] = []
+    marrow.sim_register_block_state(sim, ST_DIRT, "minecraft:dirt", true, marrow.BLOCK_KNOWN, 0.5f32, full)
+    marrow.sim_register_block_state(sim, ST_BEDROCK, "minecraft:bedrock", true, marrow.BLOCK_KNOWN, -1.0f32, full)
+    marrow.sim_register_block_state(sim, ST_WATER, "minecraft:water[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE, 100.0f32, empty)
+    marrow.sim_register_block_state(sim, ST_LAVA, "minecraft:lava[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_FLUID_SOURCE, 100.0f32, empty)
+    marrow.sim_register_block_state(sim, ST_OAK_LOG, "minecraft:oak_log[axis=y]", true, marrow.BLOCK_KNOWN, 2.0f32, full)
+    marrow.sim_register_block_state(sim, ST_BIRCH_LOG, "minecraft:birch_log[axis=y]", true, marrow.BLOCK_KNOWN, 2.0f32, full)
+    marrow.sim_register_block_state(sim, ST_OAK_LEAF_D1, "minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]", true, marrow.BLOCK_KNOWN, 0.2f32, full)
+    marrow.sim_register_block_state(sim, ST_OAK_LEAF_D2, "minecraft:oak_leaves[distance=2,persistent=false,waterlogged=false]", false, marrow.BLOCK_KNOWN, 0.2f32, full)
+    marrow.sim_register_block_state(sim, ST_OAK_LEAF_PERSIST, "minecraft:oak_leaves[distance=1,persistent=true,waterlogged=false]", false, marrow.BLOCK_KNOWN, 0.2f32, full)
+    marrow.sim_register_block_state(sim, ST_HARD_LOG, "mymod:ironwood_log[axis=y]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_NEEDS_TOOL, 5.0f32, full)
+
+    // Register `pillar` and 4 corner shapes x chops 1..7 x waterlogged false/true.
+    let shapes: [u8; 5] = [SHAPE_PILLAR_Y, SHAPE_CORNER_NW, SHAPE_CORNER_NE, SHAPE_CORNER_SW, SHAPE_CORNER_SE]
+    let id: u32 = ST_CL_BASE
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let c: u8 = 1u8
+        while c <= 7u8 {
+            let n0: str = format_chopped_log_state_name(c, shapes[si], false)
+            let n1: str = format_chopped_log_state_name(c, shapes[si], true)
+            marrow.sim_register_block_state(sim, id, n0, si == 0u64 && c == 1u8, marrow.BLOCK_KNOWN, 2.0f32, full)
+            id += 1u32
+            marrow.sim_register_block_state(sim, id, n1, false, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE, 2.0f32, full)
+            id += 1u32
+            c += 1u8
+        }
+        si += 1u64
+    }
+
+    // Tags.
+    let t_logs: u64 = marrow.channel_hash("minecraft:logs")
+    let t_leaves: u64 = marrow.channel_hash("minecraft:leaves")
+    let t_axes: u64 = marrow.channel_hash("minecraft:axes")
+    marrow.sim_add_tag(sim, t_logs, resource.key_from_bits(marrow.channel_hash("minecraft:oak_log")))
+    marrow.sim_add_tag(sim, t_logs, resource.key_from_bits(marrow.channel_hash("minecraft:birch_log")))
+    marrow.sim_add_tag(sim, t_logs, resource.key_from_bits(marrow.channel_hash("mymod:ironwood_log")))
+    marrow.sim_add_tag(sim, t_leaves, resource.key_from_bits(marrow.channel_hash("minecraft:oak_leaves")))
+    marrow.sim_add_tag(sim, t_axes, resource.key_from_bits(marrow.channel_hash("minecraft:iron_axe")))
+
+    // Item registry for `@lumberjack` namespace rule.
+    let reg_items: [str; 3] = [
+        "minecraft:iron_axe",
+        "lumberjack:diamond_lumberaxe",
+        "mekanism:atomic_disassembler",
+    ]
+    marrow.sim_set_registry_ids(sim, marrow.channel_hash("minecraft:item"), reg_items)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.viewport_w = 640i32
+        st.viewport_h = 360i32
+    })
+}
+
+priv fn add_player(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, mode: u8) {
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 2.5f64 })
+    marrow.sim_set_player_name(sim, pid, "Alex")
+    let vit: marrow.PlayerVitals = marrow.PlayerVitals {
+        health: 20.0f32
+        max_health: 20.0f32
+        game_mode: mode
+        ..marrow.player_vitals_empty()
+    }
+    marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+}
+
+priv fn plant_oak(x: i32, y0: i32, z: i32, height: i32, log_sid: u32) needs { marrow.WorldWrite } {
+    marrow.WorldWrite.set_block(0i32, x, y0 - 1i32, z, ST_DIRT)
+    let i: i32 = 0i32
+    while i < height {
+        marrow.WorldWrite.set_block(0i32, x, y0 + i, z, log_sid)
+        i += 1i32
+    }
+    marrow.WorldWrite.set_block(0i32, x, y0 + height, z, ST_OAK_LEAF_D1)
+    marrow.WorldWrite.set_block(0i32, x + 1i32, y0 + height - 1i32, z, ST_OAK_LEAF_D1)
+    marrow.WorldWrite.set_block(0i32, x + 2i32, y0 + height - 1i32, z, ST_OAK_LEAF_D2)
+}
+
+priv fn fire_break(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    item_hash: u64,
+    flags: u32,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, marrow.EventContext {
+        player_id: pid
+        dim: 0i32
+        x, y, z
+        flags
+        item_hash
+        block_state_id: marrow.WorldRead.get_block(0i32, x, y, z)
+        ..marrow.event_context_empty()
+    })
+    on_block_break()
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+        st.event_cancelled
+    })
+}
+
+priv fn set_tick(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, t: u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.frame = t
+    })
+}
+
+priv fn count_sounds(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, h: u64) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.sounds.len() {
+            if st.sounds[i].sound_hash == h { n += 1u64 }
+            i += 1u64
+        }
+        n
+    })
+}
+
+priv fn count_sent(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ch: u64) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.sent.len() {
+            if st.sent[i].channel == ch { n += 1u64 }
+            i += 1u64
+        }
+        n
+    })
+}
+
+priv fn last_sent_payload(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ch: u64) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(sim, |mut st: marrow.SimState| -> Option<Vec<u8>> {
+        let i: u64 = st.sent.len()
+        while i > 0u64 {
+            i -= 1u64
+            if st.sent[i].channel == ch {
+                let p: Vec<u8> = st.sent[i].payload.slice(0u64, st.sent[i].payload.len())
+                return .Some(move p)
+            }
+        }
+        .None
+    })
+}
+
+priv fn peek_outcome() -> ChopOutcomeKind needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return .Ignored }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].last_outcome
+}
+
+test "sim_progressive_chop_guards_waterlog_save_reload_and_survival_fail_closed" {
+    let sim = marrow.sim_new()
+    setup_treechop_sim(sim)
+    add_player(sim, 1u32, marrow.GAME_MODE_SURVIVAL)
+    let axe: u64 = marrow.channel_hash("minecraft:iron_axe")
+    let snd: u64 = marrow.channel_hash(SOUND_CHOP_WOOD_ID)
+    let ch_up: u64 = marrow.channel_hash(NET_CH_UPDATE_CHOPS)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // 5-log birch tree requires 4 chops (LOGARITHMIC a=10 NEAREST).
+        plant_oak(4i32, 64i32, 4i32, 5i32, ST_BIRCH_LOG)
+
+        // Blacklisted item (`mekanism:atomic_disassembler`) and `@lumberjack` do NOT chop.
+        set_tick(sim, 1u64)
+        assert !fire_break(sim, 1u32, 4i32, 64i32, 4i32, marrow.channel_hash("mekanism:atomic_disassembler"), marrow.EV_FLAG_CAN_HARVEST)
+        set_tick(sim, 2u64)
+        assert !fire_break(sim, 1u32, 4i32, 64i32, 4i32, marrow.channel_hash("lumberjack:diamond_lumberaxe"), marrow.EV_FLAG_CAN_HARVEST)
+
+        // Sneaking with default `INVERT_CHOPPING` does NOT chop.
+        set_tick(sim, 3u64)
+        assert !fire_break(sim, 1u32, 4i32, 64i32, 4i32, axe, EV_FLAG_SNEAKING | marrow.EV_FLAG_CAN_HARVEST)
+
+        // Chop 1: cancels break, places `chopped_log[chops=1,shape=pillar,waterlogged=false]`, plays sound, sends S2C.
+        set_tick(sim, 10u64)
+        assert fire_break(sim, 1u32, 4i32, 64i32, 4i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        assert peek_outcome() == .Chopped
+        let want1: u32 = marrow.WorldRead.block_state_id("treechop:chopped_log[chops=1,shape=pillar,waterlogged=false]") ?? 0u32
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == want1
+        assert count_sounds(sim, snd) == 1u64
+        assert count_sent(sim, ch_up) == 1u64
+
+        // Same-tick recursion guard (`preventChopRecursion = true`) ignores a second chop on tick 10
+        // (and since it's a Survival `chopped_log`, fails closed instead of voiding it).
+        let _: bool = fire_break(sim, 1u32, 4i32, 64i32, 4i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == want1
+
+        // Chop 2 on tick 11.
+        set_tick(sim, 11u64)
+        assert fire_break(sim, 1u32, 4i32, 64i32, 4i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        let want2: u32 = marrow.WorldRead.block_state_id("treechop:chopped_log[chops=2,shape=pillar,waterlogged=false]") ?? 0u32
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == want2
+
+        // Save -> shutdown -> init -> world_load preserves exact `original_state_name` and `chops = 2`!
+        on_world_save()
+        on_shutdown()
+        on_init()
+        on_world_load()
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let .Some(rec) = store_get_log_cloned(sl[0u64].store, PosKey { dim: 0i32, x: 4i32, y: 64i32, z: 4i32 }) else {
+                marrow.state_release<StateAnchor>(move lease)
+                assert false
+                return
+            }
+            assert rec.chops == 2u8
+            assert rec.original_state_name == "minecraft:birch_log[axis=y]"
+            assert !sl[0u64].ui.open
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // Chop 3 on tick 12.
+        set_tick(sim, 12u64)
+        assert fire_break(sim, 1u32, 4i32, 64i32, 4i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        assert peek_outcome() == .Chopped
+
+        // Chop 4 (felling threshold) in Survival: fails closed on `snap-8a9777f1` (`TC-GAP-02`), zero voided logs!
+        set_tick(sim, 13u64)
+        assert fire_break(sim, 1u32, 4i32, 64i32, 4i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        assert peek_outcome() == .BlockedOnCoreLoot
+        assert marrow.WorldRead.get_block(0i32, 4i32, 68i32, 4i32) == ST_BIRCH_LOG
+
+        // `mustUseCorrectToolForDrops`: ironwood log with `BLOCK_NEEDS_TOOL` ignored when `!can_harvest`.
+        plant_oak(8i32, 64i32, 4i32, 3i32, ST_HARD_LOG)
+        set_tick(sim, 14u64)
+        assert !fire_break(sim, 1u32, 8i32, 64i32, 4i32, 0u64, 0u32)
+        set_tick(sim, 15u64)
+        assert fire_break(sim, 1u32, 8i32, 64i32, 4i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+
+        // Waterlogging: 2 adjacent water sources -> `waterlogged=true`; 2 lava sources -> `waterlogged=false`.
+        plant_oak(12i32, 64i32, 4i32, 3i32, ST_OAK_LOG)
+        marrow.WorldWrite.set_block(0i32, 11i32, 64i32, 4i32, ST_WATER)
+        marrow.WorldWrite.set_block(0i32, 13i32, 64i32, 4i32, ST_WATER)
+        set_tick(sim, 16u64)
+        assert fire_break(sim, 1u32, 12i32, 64i32, 4i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        let want_wl: u32 = marrow.WorldRead.block_state_id("treechop:chopped_log[chops=1,shape=pillar,waterlogged=true]") ?? 0u32
+        assert marrow.WorldRead.get_block(0i32, 12i32, 64i32, 4i32) == want_wl
+
+        plant_oak(12i32, 64i32, 10i32, 3i32, ST_OAK_LOG)
+        marrow.WorldWrite.set_block(0i32, 11i32, 64i32, 10i32, ST_LAVA)
+        marrow.WorldWrite.set_block(0i32, 13i32, 64i32, 10i32, ST_LAVA)
+        set_tick(sim, 17u64)
+        assert fire_break(sim, 1u32, 12i32, 64i32, 10i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        assert marrow.WorldRead.get_block(0i32, 12i32, 64i32, 10i32) == want1
+
+        // Passive removal (`EV_FLAG_COMMITTED`) cleans up record.
+        marrow.WorldWrite.set_block(0i32, 12i32, 64i32, 10i32, 0u32)
+        let _: bool = fire_break(sim, 0u32, 12i32, 64i32, 10i32, 0u64, EV_FLAG_COMMITTED)
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].store.logs.contains(PosKey { dim: 0i32, x: 12i32, y: 64i32, z: 10i32 })
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // `preventChoppingOnRightClick` blocks same-tick chop after `on_block_interact`.
+        marrow.Save.cfg_set("treechop.compatibility.general.preventChoppingOnRightClick", "true")
+        on_config_reload()
+        plant_oak(2i32, 64i32, 10i32, 3i32, ST_OAK_LOG)
+        set_tick(sim, 20u64)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 2i32, y: 64i32, z: 10i32, ..marrow.event_context_empty()
+        })
+        on_block_interact()
+        assert !fire_break(sim, 1u32, 2i32, 64i32, 10i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+        set_tick(sim, 21u64)
+        assert fire_break(sim, 1u32, 2i32, 64i32, 10i32, axe, marrow.EV_FLAG_CAN_HARVEST)
+
+        // Corrupt world save blob fails closed to empty store and clears open UI.
+        let junk: [u8; 24] = [0xDEu8; 24]
+        assert marrow.Save.save_blob(SAVE_KEY_WORLD, junk)
+        on_world_load()
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].store.logs.len() == 0u64
+            assert !sl[0u64].ui.open
+            marrow.state_release<StateAnchor>(move lease)
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_net_c2s_permissions_rate_limit_and_commands_and_bounded_fell" {
+    let sim = marrow.sim_new()
+    setup_treechop_sim(sim)
+    add_player(sim, 5u32, marrow.GAME_MODE_CREATIVE)
+    let ch_req: u64 = marrow.channel_hash(NET_CH_REQUEST_SETTINGS)
+    let ch_cfm: u64 = marrow.channel_hash(NET_CH_CONFIRM_SETTINGS)
+    let ch_prm: u64 = marrow.channel_hash(NET_CH_PERMISSIONS)
+
+    provide { marrow.SimHost(sim) } {
+        // Lock `treeMustHaveLeaves` to `true` only!
+        marrow.Save.cfg_set("treechop.permissions.treeMustHaveLeaves.canBeFalse", "false")
+        on_init()
+        on_world_load()
+
+        // Spoofed sender 0 and malformed packet are rejected.
+        let bad: [u8; 3] = [1u8, 1u8, 0u8]
+        marrow.sim_push_packet(sim, ch_req, 0u32, bad)
+        marrow.sim_push_packet(sim, ch_req, 5u32, bad)
+        set_tick(sim, 100u64)
+        on_net_c2s()
+        assert count_sent(sim, ch_cfm) == 0u64
+
+        // FirstTimeSync returns silent confirmations + ServerPermissionsPacket.
+        let rbuf: [u8; 12] = [0u8; 12]
+        let all: [Setting; 4] = ChopSettings.defaults().all()
+        let rn: u64 = encode_request_settings(.FirstTimeSync, all, mut rbuf)
+        marrow.sim_push_packet(sim, ch_req, 5u32, rbuf[0u64..rn])
+        on_net_c2s()
+        assert count_sent(sim, ch_cfm) == 1u64
+        assert count_sent(sim, ch_prm) == 1u64
+
+        // Requesting forbidden `treesMustHaveLeaves = false` is DENIED and stays `true`!
+        let deny_req: [Setting; 1] = [setting_bool(.TreesMustHaveLeaves, false)]
+        let dn: u64 = encode_request_settings(.Request, deny_req, mut rbuf)
+        marrow.sim_push_packet(sim, ch_req, 5u32, rbuf[0u64..dn])
+        on_net_c2s()
+        let .Some(raw_cfm) = last_sent_payload(sim, ch_cfm) else { assert false; return }
+        let .Some(cfm) = decode_confirm_settings(raw_cfm.view_of()) else { assert false; return }
+        assert cfm.count == 1u8
+        assert cfm.settings[0u64].event == .Deny
+        assert cfm.settings[0u64].setting.value == 1u8
+
+        // Feed denied S2C back into `on_net_s2c` -> formats feedback message and keeps `true`.
+        marrow.sim_push_packet(sim, ch_cfm, 0u32, raw_cfm.view_of())
+        on_net_s2c()
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].client_settings.trees_must_have_leaves
+            assert sl[0u64].last_feedback.contains("permission")
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // Rate limiting: 20 more packets in same 20-tick window -> capped at 16 total (3 already sent by pid 5).
+        let ok_req: [Setting; 1] = [setting_bool(.ChopInCreativeMode, true)]
+        let on_len: u64 = encode_request_settings(.Request, ok_req, mut rbuf)
+        let before_cfm: u64 = count_sent(sim, ch_cfm)
+        let i: u32 = 0u32
+        while i < 20u32 {
+            marrow.sim_push_packet(sim, ch_req, 5u32, rbuf[0u64..on_len])
+            i += 1u32
+        }
+        on_net_c2s()
+        assert count_sent(sim, ch_cfm) - before_cfm == 13u64
+        // Next window (tick 120) accepts again.
+        set_tick(sim, 120u64)
+        marrow.sim_push_packet(sim, ch_req, 5u32, rbuf[0u64..on_len])
+        on_net_c2s()
+        assert count_sent(sim, ch_cfm) - before_cfm == 14u64
+
+        // `/treechop fell` permission check: perm 0 and 1 rejected; bedrock never broken; perm 2 fells 300-log tree across 2 ticks!
+        let y: i32 = 10i32
+        while y < 110i32 {
+            marrow.WorldWrite.set_block(0i32, 0i32, y, 0i32, ST_OAK_LOG)
+            marrow.WorldWrite.set_block(0i32, 1i32, y, 0i32, ST_OAK_LOG)
+            marrow.WorldWrite.set_block(0i32, 2i32, y, 0i32, ST_OAK_LOG)
+            y += 1i32
+        }
+        marrow.WorldWrite.set_block(0i32, 5i32, 10i32, 5i32, ST_BEDROCK)
+
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 5u32, flags: 1u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/treechop fell 0 10 0")
+        on_command_exec()
+        assert marrow.WorldRead.get_block(0i32, 0i32, 10i32, 0i32) == ST_OAK_LOG
+
+        // Bedrock stays intact (fixes upstream `ServerCommands` bug).
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 5u32, flags: 2u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/treechop fell 5 10 5")
+        on_command_exec()
+        assert marrow.WorldRead.get_block(0i32, 5i32, 10i32, 5i32) == ST_BEDROCK
+
+        // Creative player with perm 2 fells 300-log tree: 256 drained immediately, 44 remain for next `on_server_tick`.
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 5u32, flags: 2u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/treechop fell 0 10 0")
+        on_command_exec()
+        assert peek_outcome() == .Felled
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].fell_queue.len() == 44u64
+            marrow.state_release<StateAnchor>(move lease)
+        }
+        on_server_tick()
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].fell_queue.len() == 0u64
+            marrow.state_release<StateAnchor>(move lease)
+        }
+        assert marrow.WorldRead.get_block(0i32, 0i32, 10i32, 0i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 2i32, 109i32, 0i32) == 0u32
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_ui_settings_screen_and_chop_indicator_matrix" {
+    let sim = marrow.sim_new()
+    setup_treechop_sim(sim)
+    add_player(sim, marrow.LOCAL_PLAYER_ID, marrow.GAME_MODE_SURVIVAL)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        plant_oak(4i32, 64i32, 4i32, 4i32, ST_OAK_LOG)
+        // House pillar with persistent leaf at (10, 64, 4).
+        marrow.WorldWrite.set_block(0i32, 10i32, 64i32, 4i32, ST_OAK_LOG)
+        marrow.WorldWrite.set_block(0i32, 10i32, 65i32, 4i32, ST_OAK_LOG)
+        marrow.WorldWrite.set_block(0i32, 10i32, 66i32, 4i32, ST_OAK_LEAF_PERSIST)
+
+        // Looking at oak tree in Survival -> indicator visible.
+        let vit_tree: marrow.PlayerVitals = marrow.PlayerVitals {
+            health: 20.0f32, max_health: 20.0f32, game_mode: marrow.GAME_MODE_SURVIVAL,
+            target_kind: marrow.TARGET_BLOCK, target_bx: 4i32, target_by: 64i32, target_bz: 4i32,
+            ..marrow.player_vitals_empty()
+        }
+        marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(vit_tree))
+        on_hud_2d()
+        assert peek_indicator()
+
+        // Sneaking -> hidden (INVERT_CHOPPING).
+        marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(marrow.PlayerVitals {
+            flags: marrow.PLAYER_FLAG_SNEAKING, ..vit_tree
+        }))
+        on_hud_2d()
+        assert !peek_indicator()
+
+        // Spectator -> hidden.
+        marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(marrow.PlayerVitals {
+            game_mode: marrow.GAME_MODE_SPECTATOR, ..vit_tree
+        }))
+        on_hud_2d()
+        assert !peek_indicator()
+
+        // Looking at player log house with persistent leaves -> hidden.
+        marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(marrow.PlayerVitals {
+            target_bx: 10i32, ..vit_tree
+        }))
+        on_hud_2d()
+        assert !peek_indicator()
+
+        // Back to tree, open settings screen via `KEY_N` -> indicator hidden, screen open.
+        marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(vit_tree))
+        marrow.sim_tap_key(sim, marrow.KEY_N)
+        on_input()
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == SETTINGS_SCREEN_ID.to_u32()
+        on_hud_2d()
+        assert !peek_indicator()
+
+        // Switch to page 2 and toggle `Chopping indicator` off.
+        marrow.sim_click(sim, UI_ID_PAGE_2)
+        on_hud_2d()
+        marrow.sim_click(sim, UI_ID_TOGGLE_INDICATOR)
+        on_hud_2d()
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].ui.page == 1u8
+            assert !sl[0u64].cfg.client.show_chopping_indicators
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // Close with `Escape`.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_input()
+        assert !marrow.Ui.gui_screen_open()
+
+        // Indicator stays hidden because we toggled it off.
+        on_hud_2d()
+        assert !peek_indicator()
+
+        // Foreign screen (e.g. PauseScreen / ChatScreen, id=0) never draws indicator or settings.
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        on_hud_2d()
+        assert !peek_indicator()
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+priv fn peek_indicator() -> bool needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return false }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].ui.last_indicator_visible
+}
+
+test "sim_player_join_leave_client_sync_and_2x2_corner_and_locked_gui" {
+    let sim = marrow.sim_new()
+    setup_treechop_sim(sim)
+    add_player(sim, 7u32, marrow.GAME_MODE_CREATIVE)
+    add_player(sim, marrow.LOCAL_PLAYER_ID, marrow.GAME_MODE_CREATIVE)
+    let ch_req: u64 = marrow.channel_hash(NET_CH_REQUEST_SETTINGS)
+    let ch_cfm: u64 = marrow.channel_hash(NET_CH_CONFIRM_SETTINGS)
+    let ch_prm: u64 = marrow.channel_hash(NET_CH_PERMISSIONS)
+    let ch_up: u64 = marrow.channel_hash(NET_CH_UPDATE_CHOPS)
+
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("treechop.permissions.choppingEnabled.canBeFalse", "false")
+        on_init()
+        on_world_load()
+
+        // 2x2 oak tree at (0..1, 64..67, 0..1) -> 16 logs; chopping NW corner (0,64,0) sets `shape=corner_nw`!
+        let y: i32 = 64i32
+        while y <= 67i32 {
+            marrow.WorldWrite.set_block(0i32, 0i32, y, 0i32, ST_OAK_LOG)
+            marrow.WorldWrite.set_block(0i32, 1i32, y, 0i32, ST_OAK_LOG)
+            marrow.WorldWrite.set_block(0i32, 0i32, y, 1i32, ST_OAK_LOG)
+            marrow.WorldWrite.set_block(0i32, 1i32, y, 1i32, ST_OAK_LOG)
+            y += 1i32
+        }
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 0i32, ST_DIRT)
+        marrow.WorldWrite.set_block(0i32, 0i32, 68i32, 0i32, ST_OAK_LEAF_D1)
+
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, flags: 2u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/treechop chop 0 64 0 3")
+        on_command_exec()
+        assert peek_outcome() == .Chopped
+        let want_nw3: u32 = marrow.WorldRead.block_state_id("treechop:chopped_log[chops=3,shape=corner_nw,waterlogged=false]") ?? 0u32
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 0i32) == want_nw3
+
+        // `on_client_tick` sends `FirstTimeSync` once.
+        on_client_tick()
+        assert count_sent(sim, ch_req) == 1u64
+        on_client_tick()
+        assert count_sent(sim, ch_req) == 1u64
+
+        // `on_player_join` sends `ServerPermissions` and existing chopped-log `ServerUpdateChops`.
+        let up_before: u64 = count_sent(sim, ch_up)
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, ..marrow.event_context_empty() })
+        on_player_join()
+        assert count_sent(sim, ch_prm) == 1u64
+        assert count_sent(sim, ch_up) == up_before + 1u64
+
+        // Sync player 7 with `chopInCreativeMode = true`, then verify a second `FirstTimeSync` with
+        // `chopInCreativeMode = false` returns the server's saved `true` (does NOT overwrite!).
+        let rbuf: [u8; 12] = [0u8; 12]
+        let s_on: [Setting; 1] = [setting_bool(.ChopInCreativeMode, true)]
+        let n1: u64 = encode_request_settings(.Request, s_on, mut rbuf)
+        marrow.sim_push_packet(sim, ch_req, 7u32, rbuf[0u64..n1])
+        on_net_c2s()
+        let s_def: [Setting; 4] = ChopSettings.defaults().all()
+        let n2: u64 = encode_request_settings(.FirstTimeSync, s_def, mut rbuf)
+        marrow.sim_push_packet(sim, ch_req, 7u32, rbuf[0u64..n2])
+        on_net_c2s()
+        let .Some(raw_c) = last_sent_payload(sim, ch_cfm) else { assert false; return }
+        let .Some(cfm) = decode_confirm_settings(raw_c.view_of()) else { assert false; return }
+        assert cfm.count == 4u8
+        assert cfm.settings[3u64].setting.field == .ChopInCreativeMode
+        assert cfm.settings[3u64].setting.value == 1u8
+        assert cfm.settings[3u64].event == .Silent
+
+        // In `ClientSettingsScreen`, clicking locked `Chopping` does NOT emit a C2S request,
+        // while clicking unlocked `Chop in creative mode` (visible on page 1 in Creative!) DOES.
+        let req_before: u64 = count_sent(sim, ch_req)
+        marrow.sim_set_gui_screen(sim, true, SETTINGS_SCREEN_ID.to_u32())
+        marrow.sim_click(sim, UI_ID_TOGGLE_CHOPPING)
+        on_hud_2d()
+        assert count_sent(sim, ch_req) == req_before
+        marrow.sim_click(sim, UI_ID_TOGGLE_CREATIVE)
+        on_hud_2d()
+        assert count_sent(sim, ch_req) == req_before + 1u64
+
+        // `on_player_leave` cleans up rate-limit bucket for player 7.
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 7u32, ..marrow.event_context_empty() })
+        on_player_leave()
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].rate_limits.is_empty()
+            marrow.state_release<StateAnchor>(move lease)
+        }
+
+        // `on_world_load` clears open UI (no ghost screen).
+        on_world_load()
+        {
+            let .Some(lease) = claim_state() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].ui.open
+            marrow.state_release<StateAnchor>(move lease)
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

@@ -1,0 +1,539 @@
+namespace treechop
+
+// Strict, bounded, fail-closed binary codecs for:
+// 1. Per-world save blob (`TCSV` v1, IEEE CRC-32 trailer).
+// 2. `NetC2s` `treechop:client_request_settings` (max 12 bytes).
+// 3. `NetS2c` `treechop:server_confirm_settings` (max 16 bytes).
+// 4. `NetS2c` `treechop:server_permissions` (exact 4 bytes).
+// 5. `NetS2c` `treechop:server_update_chops` (max 300 bytes).
+
+/// World save magic `"TCSV"` (`0x56534354` little-endian).
+pub const SAVE_MAGIC: u32 = 0x5653_4354u32
+/// World save format version.
+pub const SAVE_VERSION: u16 = 1u16
+/// Fixed world save header size in bytes (`magic:4, ver:2, flags:2, log_count:4, player_count:4`).
+pub const SAVE_HEADER_BYTES: u64 = 16u64
+/// World save CRC-32 trailer size in bytes.
+pub const SAVE_CRC_BYTES: u64 = 4u64
+
+/// Network protocol version byte.
+pub const NET_PROTO_VERSION: u8 = 1u8
+/// Packet tag for `ClientRequestSettingsPacket`.
+pub const PKT_TAG_REQUEST_SETTINGS: u8 = 1u8
+/// Packet tag for `ServerConfirmSettingsPacket`.
+pub const PKT_TAG_CONFIRM_SETTINGS: u8 = 2u8
+/// Packet tag for `ServerPermissionsPacket`.
+pub const PKT_TAG_PERMISSIONS: u8 = 3u8
+/// Packet tag for `ServerUpdateChopsPacket`.
+pub const PKT_TAG_UPDATE_CHOPS: u8 = 4u8
+
+/// Maximum valid `ClientRequestSettingsPacket` length (`4 + 4 * 2 = 12`).
+pub const NET_REQUEST_MAX_BYTES: u64 = 12u64
+/// Maximum valid `ServerConfirmSettingsPacket` length (`4 + 4 * 3 = 16`).
+pub const NET_CONFIRM_MAX_BYTES: u64 = 16u64
+/// Exact `ServerPermissionsPacket` length.
+pub const NET_PERMISSIONS_BYTES: u64 = 4u64
+/// Maximum valid `ServerUpdateChopsPacket` length (`3 + 16 + 15 + 256 = 290`).
+pub const NET_UPDATE_CHOPS_MAX_BYTES: u64 = 296u64
+
+/// `ChoppedLogRecord` wire flag bit 0: `loot_dropped`.
+priv const REC_FLAG_LOOT_DROPPED: u8 = 1u8 << 0u8
+/// `ChoppedLogRecord` wire flag bit 1: `waterlogged`.
+priv const REC_FLAG_WATERLOGGED: u8 = 1u8 << 1u8
+/// Mask of valid `ChoppedLogRecord` wire flags.
+priv const REC_FLAG_MASK: u8 = 3u8
+
+/// Decoded `ClientRequestSettingsPacket` (zero-alloc fixed capacity).
+@derive(Copy, Eq)
+pub struct RequestSettingsPacket {
+    /// Request kind (`FirstTimeSync` or `Request`).
+    pub event: RequestEvent
+    /// Requested settings (`0..count`).
+    pub settings: [Setting; 4]
+    /// Number of valid entries (`1..=4`).
+    pub count: u8
+}
+
+/// Decoded `ServerConfirmSettingsPacket` (zero-alloc fixed capacity).
+@derive(Copy, Eq)
+pub struct ConfirmSettingsPacket {
+    /// Confirmed settings (`0..count`).
+    pub settings: [ConfirmedSetting; 4]
+    /// Number of valid entries (`0..=4`).
+    pub count: u8
+}
+
+/// Decoded `ServerUpdateChopsPacket`.
+@derive(Eq)
+pub enum UpdateChopsPacket {
+    /// Remove the client-mirrored chopped log record at `pos`.
+    Remove {
+        /// Removed block position.
+        pub pos: PosKey
+    }
+    /// Insert or update the client-mirrored chopped log record.
+    Upsert {
+        /// Validated chopped log record.
+        pub record: ChoppedLogRecord
+    }
+}
+
+/// Computes IEEE 802.3 CRC-32 over `data` with zero heap allocations.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let bit: u32 = 0u32
+        while bit < 8u32 {
+            let mask: u32 = if (crc & 1u32) != 0u32 { 0xEDB8_8320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+            bit += 1u32
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_i32_le(b: [u8], off: u64) -> i32 {
+    wire.get_i32_le(b, off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    wire.get_u64_le(b, off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    out.push_bytes(tmp)
+}
+
+priv fn rec_flags_byte(r: ChoppedLogRecord) -> u8 {
+    let f: u8 = 0u8
+    if r.loot_dropped { f = f | REC_FLAG_LOOT_DROPPED }
+    if r.waterlogged { f = f | REC_FLAG_WATERLOGGED }
+    f
+}
+
+priv fn encode_record_body(mut out: std.bytes.Bytes, r: ChoppedLogRecord) {
+    push_i32_le(mut out, r.pos.dim)
+    push_i32_le(mut out, r.pos.x)
+    push_i32_le(mut out, r.pos.y)
+    push_i32_le(mut out, r.pos.z)
+    out.push_byte(r.chops)
+    out.push_byte(r.shape)
+    out.push_byte(r.unchopped_radius)
+    out.push_byte(r.max_num_chops)
+    out.push_byte(rec_flags_byte(r))
+    out.push_u64_le(std.f64.to_bits(r.support_factor))
+    let name_len: u16 = r.original_state_name.len().to_u16()
+    out.push_u16_le(name_len)
+    out.push_str(r.original_state_name)
+}
+
+priv fn decode_record_body(raw: [u8], start: u64, end: u64) -> Option<(ChoppedLogRecord, u64)> {
+    // Fixed portion: 16 (pos) + 5 (u8s) + 8 (f64) + 2 (name_len) = 31 bytes.
+    if end < start || end - start < 31u64 {
+        return .None
+    }
+    let dim: i32 = read_i32_le(raw, start)
+    let x: i32 = read_i32_le(raw, start + 4u64)
+    let y: i32 = read_i32_le(raw, start + 8u64)
+    let z: i32 = read_i32_le(raw, start + 12u64)
+    let chops: u8 = raw[start + 16u64]
+    let shape: u8 = raw[start + 17u64]
+    let unchopped_radius: u8 = raw[start + 18u64]
+    let max_num_chops: u8 = raw[start + 19u64]
+    let flags: u8 = raw[start + 20u64]
+    if (flags & (0xFFu8 ^ REC_FLAG_MASK)) != 0u8 {
+        return .None
+    }
+    let sup_bits: u64 = read_u64_le(raw, start + 21u64)
+    let support_factor: f64 = std.f64.from_bits(sup_bits)
+    let name_len: u64 = read_u16_le(raw, start + 29u64).to_u64()
+    if name_len == 0u64 || name_len > MAX_STATE_NAME_BYTES {
+        return .None
+    }
+    let name_start: u64 = start + 31u64
+    if end - name_start < name_len {
+        return .None
+    }
+    let name: str = try {
+        std.text.from_utf8_slice(raw[name_start..(name_start + name_len)])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let rec: ChoppedLogRecord = ChoppedLogRecord {
+        pos: PosKey { dim, x, y, z }
+        original_state_name: move name
+        chops
+        shape
+        unchopped_radius
+        max_num_chops
+        support_factor
+        loot_dropped: (flags & REC_FLAG_LOOT_DROPPED) != 0u8
+        waterlogged: (flags & REC_FLAG_WATERLOGGED) != 0u8
+    }
+    if !chopped_record_is_valid(rec) {
+        return .None
+    }
+    .Some((move rec, name_start + name_len))
+}
+
+/// Encodes `store` into a `TCSV` v1 binary blob with trailing IEEE CRC-32.
+pub fn encode_world_save(store: TreeChopStore) -> Vec<u8> {
+    let keys: [PosKey] = store.logs.keys_view()
+    let log_count: u64 = if keys.len() > MAX_CHOPPED_LOG_RECORDS { MAX_CHOPPED_LOG_RECORDS } else { keys.len() }
+    let player_count: u64 = if store.players.len() > MAX_PLAYER_RECORDS { MAX_PLAYER_RECORDS } else { store.players.len() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        SAVE_HEADER_BYTES + log_count * 64u64 + player_count * 18u64 + SAVE_CRC_BYTES
+    )
+    out.push_u32_le(SAVE_MAGIC)
+    out.push_u16_le(SAVE_VERSION)
+    out.push_u16_le(0u16)
+    // Count only valid records so header matches body strictly.
+    let valid_logs: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < log_count {
+        if store.logs.get_view(keys[ci]) is .Some(rec) {
+            if chopped_record_is_valid(rec) {
+                valid_logs += 1u32
+            }
+        }
+        ci += 1u64
+    }
+    let valid_players: u32 = 0u32
+    let pi: u64 = 0u64
+    while pi < player_count {
+        if !uuid_is_nil(store.players[pi].uuid) {
+            valid_players += 1u32
+        }
+        pi += 1u64
+    }
+    out.push_u32_le(valid_logs)
+    out.push_u32_le(valid_players)
+
+    let i: u64 = 0u64
+    while i < log_count {
+        if store.logs.get_view(keys[i]) is .Some(rec) {
+            if chopped_record_is_valid(rec) {
+                encode_record_body(mut out, rec)
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < player_count {
+        let pr: PlayerSettingsRecord = store.players[j]
+        if !uuid_is_nil(pr.uuid) {
+            out.push_u64_le(pr.uuid.hi)
+            out.push_u64_le(pr.uuid.lo)
+            let bits: u8 = (if pr.data.settings.chopping_enabled { 1u8 } else { 0u8 })
+                | (if pr.data.settings.sneak_behavior == .InvertChopping { 2u8 } else { 0u8 })
+                | (if pr.data.settings.trees_must_have_leaves { 4u8 } else { 0u8 })
+                | (if pr.data.settings.chop_in_creative_mode { 8u8 } else { 0u8 })
+                | (if pr.data.is_synced { 16u8 } else { 0u8 })
+            out.push_byte(bits)
+            out.push_byte(0u8)
+        }
+        j += 1u64
+    }
+    let crc: u32 = crc32_ieee(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes a `TCSV` v1 world save blob, returning `.None` on any corruption or violation.
+pub fn decode_world_save(raw: [u8]) -> Option<TreeChopStore> {
+    if raw.len() < SAVE_HEADER_BYTES + SAVE_CRC_BYTES || raw.len() > SAVE_WORLD_MAX_BYTES {
+        return .None
+    }
+    let body_end: u64 = raw.len() - SAVE_CRC_BYTES
+    let want_crc: u32 = read_u32_le(raw, body_end)
+    if crc32_ieee(raw[0u64..body_end]) != want_crc {
+        return .None
+    }
+    if read_u32_le(raw, 0u64) != SAVE_MAGIC {
+        return .None
+    }
+    if read_u16_le(raw, 4u64) != SAVE_VERSION {
+        return .None
+    }
+    if read_u16_le(raw, 6u64) != 0u16 {
+        return .None
+    }
+    let log_count: u64 = read_u32_le(raw, 8u64).to_u64()
+    let player_count: u64 = read_u32_le(raw, 12u64).to_u64()
+    if log_count > MAX_CHOPPED_LOG_RECORDS || player_count > MAX_PLAYER_RECORDS {
+        return .None
+    }
+    // Reject impossible counts before allocating.
+    let min_needed: u64 = log_count * 32u64 + player_count * 18u64
+    if body_end - SAVE_HEADER_BYTES < min_needed {
+        return .None
+    }
+    let store: TreeChopStore = TreeChopStore.new()
+    let off: u64 = SAVE_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < log_count {
+        let .Some((rec, next_off)) = decode_record_body(raw, off, body_end) else {
+            return .None
+        }
+        if store.logs.contains(rec.pos) {
+            return .None
+        }
+        let k: PosKey = rec.pos
+        store.logs.insert(k, move rec)
+        off = next_off
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < player_count {
+        if body_end - off < 18u64 {
+            return .None
+        }
+        let hi: u64 = read_u64_le(raw, off)
+        let lo: u64 = read_u64_le(raw, off + 8u64)
+        let bits: u8 = raw[off + 16u64]
+        let reserved: u8 = raw[off + 17u64]
+        off += 18u64
+        let uuid: Uuid128 = Uuid128 { hi, lo }
+        if uuid_is_nil(uuid) || reserved != 0u8 || (bits & 0xE0u8) != 0u8 {
+            return .None
+        }
+        if store_find_player(store, uuid).is_some() {
+            return .None
+        }
+        let settings: ChopSettings = ChopSettings {
+            chopping_enabled: (bits & 1u8) != 0u8
+            sneak_behavior: if (bits & 2u8) != 0u8 { .InvertChopping } else { .None }
+            trees_must_have_leaves: (bits & 4u8) != 0u8
+            chop_in_creative_mode: (bits & 8u8) != 0u8
+        }
+        store.players.push(PlayerSettingsRecord {
+            uuid
+            data: SyncedChopData { settings, is_synced: (bits & 16u8) != 0u8 }
+        })
+        j += 1u64
+    }
+    if off != body_end {
+        return .None
+    }
+    .Some(move store)
+}
+
+/// Encodes a `ClientRequestSettingsPacket` into `out` (must have `len >= 12`), returning byte count.
+@budget(max_heap_allocs: 0)
+pub fn encode_request_settings(event: RequestEvent, settings: [Setting], mut out: [u8; 12]) -> u64 {
+    let n: u64 = if settings.len() > 4u64 { 4u64 } else { settings.len() }
+    if n == 0u64 {
+        return 0u64
+    }
+    out[0u64] = NET_PROTO_VERSION
+    out[1u64] = PKT_TAG_REQUEST_SETTINGS
+    out[2u64] = match event { .FirstTimeSync => 0u8, .Request => 1u8 }
+    out[3u64] = n.to_u8()
+    let i: u64 = 0u64
+    while i < n {
+        out[4u64 + i * 2u64] = field_to_u8(settings[i].field)
+        out[5u64 + i * 2u64] = settings[i].value
+        i += 1u64
+    }
+    4u64 + n * 2u64
+}
+
+/// Strictly decodes a `ClientRequestSettingsPacket` (rejects bad tags, unknown enums, duplicates, trailing bytes).
+@budget(max_heap_allocs: 0)
+pub fn decode_request_settings(raw: [u8]) -> Option<RequestSettingsPacket> {
+    if raw.len() < 6u64 || raw.len() > NET_REQUEST_MAX_BYTES {
+        return .None
+    }
+    if raw[0u64] != NET_PROTO_VERSION || raw[1u64] != PKT_TAG_REQUEST_SETTINGS {
+        return .None
+    }
+    let event: RequestEvent = match raw[2u64] {
+        0u8 => .FirstTimeSync,
+        1u8 => .Request,
+        _ => return .None,
+    }
+    let count: u8 = raw[3u64]
+    if count == 0u8 || count > SETTINGS_FIELD_COUNT {
+        return .None
+    }
+    if raw.len() != 4u64 + count.to_u64() * 2u64 {
+        return .None
+    }
+    let z: Setting = Setting { field: .Chopping, value: 0u8 }
+    let items: [Setting; 4] = [z, z, z, z]
+    let seen_mask: u8 = 0u8
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let .Some(field) = field_from_u8(raw[4u64 + i * 2u64]) else { return .None }
+        let val: u8 = raw[5u64 + i * 2u64]
+        if !setting_value_valid(field, val) {
+            return .None
+        }
+        let bit: u8 = 1u8 << field_to_u8(field)
+        if (seen_mask & bit) != 0u8 {
+            return .None
+        }
+        seen_mask = seen_mask | bit
+        items[i] = Setting { field, value: val }
+        i += 1u64
+    }
+    .Some(RequestSettingsPacket { event, settings: items, count })
+}
+
+/// Encodes a `ServerConfirmSettingsPacket` into `out`, returning byte count.
+@budget(max_heap_allocs: 0)
+pub fn encode_confirm_settings(batch: ConfirmBatch, mut out: [u8; 16]) -> u64 {
+    let n: u64 = if batch.count > 4u8 { 4u64 } else { batch.count.to_u64() }
+    out[0u64] = NET_PROTO_VERSION
+    out[1u64] = PKT_TAG_CONFIRM_SETTINGS
+    out[2u64] = n.to_u8()
+    out[3u64] = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let cs: ConfirmedSetting = batch.items[i]
+        out[4u64 + i * 3u64] = field_to_u8(cs.setting.field)
+        out[5u64 + i * 3u64] = cs.setting.value
+        out[6u64 + i * 3u64] = match cs.event {
+            .Accept => 0u8,
+            .Deny => 1u8,
+            .Silent => 2u8,
+        }
+        i += 1u64
+    }
+    4u64 + n * 3u64
+}
+
+/// Strictly decodes a `ServerConfirmSettingsPacket`.
+@budget(max_heap_allocs: 0)
+pub fn decode_confirm_settings(raw: [u8]) -> Option<ConfirmSettingsPacket> {
+    if raw.len() < 4u64 || raw.len() > NET_CONFIRM_MAX_BYTES {
+        return .None
+    }
+    if raw[0u64] != NET_PROTO_VERSION || raw[1u64] != PKT_TAG_CONFIRM_SETTINGS || raw[3u64] != 0u8 {
+        return .None
+    }
+    let count: u8 = raw[2u64]
+    if count > SETTINGS_FIELD_COUNT || raw.len() != 4u64 + count.to_u64() * 3u64 {
+        return .None
+    }
+    let z: ConfirmedSetting = ConfirmedSetting {
+        setting: Setting { field: .Chopping, value: 0u8 }
+        event: .Silent
+    }
+    let items: [ConfirmedSetting; 4] = [z, z, z, z]
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let .Some(field) = field_from_u8(raw[4u64 + i * 3u64]) else { return .None }
+        let val: u8 = raw[5u64 + i * 3u64]
+        if !setting_value_valid(field, val) {
+            return .None
+        }
+        let ev: ConfirmEvent = match raw[6u64 + i * 3u64] {
+            0u8 => .Accept,
+            1u8 => .Deny,
+            2u8 => .Silent,
+            _ => return .None,
+        }
+        items[i] = ConfirmedSetting { setting: Setting { field, value: val }, event: ev }
+        i += 1u64
+    }
+    .Some(ConfirmSettingsPacket { settings: items, count })
+}
+
+/// Encodes a `ServerPermissionsPacket` (exact 4 bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_permissions(perms: Permissions) -> [u8; 4] {
+    [NET_PROTO_VERSION, PKT_TAG_PERMISSIONS, perms.mask, 0u8]
+}
+
+/// Strictly decodes a `ServerPermissionsPacket`.
+@budget(max_heap_allocs: 0)
+pub fn decode_permissions(raw: [u8]) -> Option<Permissions> {
+    if raw.len() != NET_PERMISSIONS_BYTES {
+        return .None
+    }
+    if raw[0u64] != NET_PROTO_VERSION || raw[1u64] != PKT_TAG_PERMISSIONS || raw[3u64] != 0u8 {
+        return .None
+    }
+    .Some(Permissions { mask: raw[2u64] })
+}
+
+/// Encodes a `ServerUpdateChopsPacket` upsert for `rec`.
+pub fn encode_update_chops_upsert(rec: ChoppedLogRecord) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34u64 + rec.original_state_name.len())
+    out.push_byte(NET_PROTO_VERSION)
+    out.push_byte(PKT_TAG_UPDATE_CHOPS)
+    out.push_byte(1u8)
+    encode_record_body(mut out, rec)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a `ServerUpdateChopsPacket` removal for `pos` (exact 19 bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_update_chops_remove(pos: PosKey) -> [u8; 19] {
+    let out: [u8; 19] = [0u8; 19]
+    out[0u64] = NET_PROTO_VERSION
+    out[1u64] = PKT_TAG_UPDATE_CHOPS
+    out[2u64] = 0u8
+    wire.put_i32_le(mut out, 3u64, pos.dim)
+    wire.put_i32_le(mut out, 7u64, pos.x)
+    wire.put_i32_le(mut out, 11u64, pos.y)
+    wire.put_i32_le(mut out, 15u64, pos.z)
+    out
+}
+
+/// Strictly decodes a `ServerUpdateChopsPacket`.
+pub fn decode_update_chops(raw: [u8]) -> Option<UpdateChopsPacket> {
+    if raw.len() < 19u64 || raw.len() > NET_UPDATE_CHOPS_MAX_BYTES {
+        return .None
+    }
+    if raw[0u64] != NET_PROTO_VERSION || raw[1u64] != PKT_TAG_UPDATE_CHOPS {
+        return .None
+    }
+    let kind: u8 = raw[2u64]
+    if kind == 0u8 {
+        if raw.len() != 19u64 {
+            return .None
+        }
+        let pos: PosKey = PosKey {
+            dim: read_i32_le(raw, 3u64)
+            x: read_i32_le(raw, 7u64)
+            y: read_i32_le(raw, 11u64)
+            z: read_i32_le(raw, 15u64)
+        }
+        return .Some(.Remove { pos })
+    }
+    if kind == 1u8 {
+        let .Some((rec, next_off)) = decode_record_body(raw, 3u64, raw.len()) else {
+            return .None
+        }
+        if next_off != raw.len() {
+            return .None
+        }
+        return .Some(.Upsert { record: move rec })
+    }
+    .None
+}

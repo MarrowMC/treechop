@@ -1,0 +1,751 @@
+namespace treechop
+
+// Authoritative world store for `treechop:chopped_log` records, per-player
+// `SyncedChopData`, bounded per-tick felling queue, and cached block/item
+// classification tables.
+
+/// Maximum cached `state_id -> BlockClass` entries before clearing.
+pub const BLOCK_CLASS_CACHE_CAP: u64 = 16384u64
+/// Maximum bytes read from `Data.registry_ids("minecraft:item")`.
+pub const ITEM_REGISTRY_MAX_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+/// Specialized tree detector profile selected by the origin log block.
+@derive(Copy, Eq)
+pub enum DetectorKind {
+    /// Default `TreeDetectorBuilder` (`HORIZONTAL_AND_ABOVE`, `ADJACENTS`, `SMART`, config distance).
+    Default
+    /// `HugeMushroomHandler` (`HORIZONTAL_AND_ABOVE`, `ADJACENTS_AND_BELOW`, `SMART`, distance 5).
+    HugeMushroom
+    /// `HugeFungusHandler` (`HORIZONTAL_AND_ABOVE`, `ADJACENTS`, `SMART`, distance 6).
+    HugeFungus
+    /// `ProblematicLeavesTreeHandler` (`HORIZONTAL_AND_ABOVE`, `ADJACENTS_AND_DIAGONALS`, `SHORTEST_PATH`, distance 7).
+    ProblematicLeaves
+}
+
+/// `BlockClass.flags` bit 0: block is air (`state_id == 0` or `minecraft:air`/`cave_air`/`void_air`).
+pub const BC_AIR: u16 = 1u16 << 0u16
+/// `BlockClass.flags` bit 1: block is `treechop:chopped_log`.
+pub const BC_CHOPPED_LOG: u16 = 1u16 << 1u16
+/// `BlockClass.flags` bit 2: block is in `choppableBlocks` (default log matcher).
+pub const BC_CHOPPABLE: u16 = 1u16 << 2u16
+/// `BlockClass.flags` bit 3: block is in `leavesBlocks` (respecting `ignorePersistentLeaves`).
+pub const BC_LEAVES: u16 = 1u16 << 3u16
+/// `BlockClass.flags` bit 4: block is a `hugeMushrooms.logs` block.
+pub const BC_MUSHROOM_LOG: u16 = 1u16 << 4u16
+/// `BlockClass.flags` bit 5: block is a `hugeMushrooms.leaves` block.
+pub const BC_MUSHROOM_LEAF: u16 = 1u16 << 5u16
+/// `BlockClass.flags` bit 6: block is a `hugeFungi.logs` block.
+pub const BC_FUNGUS_LOG: u16 = 1u16 << 6u16
+/// `BlockClass.flags` bit 7: block is a `hugeFungi.leaves` block.
+pub const BC_FUNGUS_LEAF: u16 = 1u16 << 7u16
+/// `BlockClass.flags` bit 8: block is a `problematicLeavesTrees.logs` block.
+pub const BC_PROB_LOG: u16 = 1u16 << 8u16
+/// `BlockClass.flags` bit 9: block is a `problematicLeavesTrees.leaves` block.
+pub const BC_PROB_LEAF: u16 = 1u16 << 9u16
+/// `BlockClass.flags` bit 10: block is in `leafDecayExceptions` (breaks instead of decaying).
+pub const BC_LEAF_DECAY_EXC: u16 = 1u16 << 10u16
+/// `BlockClass.flags` bit 11: block has `LeavesBlock.DISTANCE`.
+pub const BC_HAS_DISTANCE: u16 = 1u16 << 11u16
+/// `BlockClass.flags` bit 12: block has `LeavesBlock.PERSISTENT`.
+pub const BC_HAS_PERSISTENT: u16 = 1u16 << 12u16
+/// `BlockClass.flags` bit 13: block has `persistent=true`.
+pub const BC_PERSISTENT: u16 = 1u16 << 13u16
+/// `BlockClass.flags` bit 14: block is waterlogged or a water source block.
+pub const BC_WATER_SOURCE: u16 = 1u16 << 14u16
+/// `BlockClass.flags` bit 15: block requires the correct tool for drops (`BLOCK_NEEDS_TOOL`).
+pub const BC_NEEDS_TOOL: u16 = 1u16 << 15u16
+
+/// Compact per-`BlockState` classification (16 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct BlockClass {
+    /// `BC_*` bitmask.
+    pub flags: u16
+    /// `LeavesBlock.DISTANCE` value when `BC_HAS_DISTANCE` is set (`0` otherwise).
+    pub leaf_distance: u8
+    /// `chops` property value when `BC_CHOPPED_LOG` is set (`0` otherwise).
+    pub prop_chops: u8
+    /// True when the block carries `waterlogged=true` (so felling restores water source, not air).
+    pub waterlogged: bool
+    /// True when the block is a `PipeBlock` with all 6 directional booleans.
+    pub has_all_pipe_faces: bool
+    /// Reserved padding for alignment.
+    pub pad: u16
+    /// `xxh64` of the base `ns:path` block ID.
+    pub base_hash: u64
+}
+
+/// Returns the `BlockClass` for air.
+@budget(max_heap_allocs: 0)
+pub fn block_class_air() -> BlockClass {
+    BlockClass {
+        flags: BC_AIR
+        leaf_distance: 0u8
+        prop_chops: 0u8
+        waterlogged: false
+        has_all_pipe_faces: false
+        pad: 0u16
+        base_hash: 0u64
+    }
+}
+
+/// Returns the `BlockClass` for a non-tree solid block.
+@budget(max_heap_allocs: 0)
+pub fn block_class_other(base_hash: u64) -> BlockClass {
+    BlockClass {
+        flags: 0u16
+        leaf_distance: 0u8
+        prop_chops: 0u8
+        waterlogged: false
+        has_all_pipe_faces: false
+        pad: 0u16
+        base_hash
+    }
+}
+
+/// Returns `true` when `bc` has `bit` set.
+@budget(max_heap_allocs: 0)
+pub fn BlockClass.has(bc: BlockClass, bit: u16) -> bool {
+    (bc.flags & bit) != 0u16
+}
+
+/// Returns `true` when `bc` is choppable under the default matcher (or is `chopped_log`).
+@budget(max_heap_allocs: 0)
+pub fn BlockClass.is_choppable(bc: BlockClass) -> bool {
+    (bc.flags & (BC_CHOPPABLE | BC_CHOPPED_LOG)) != 0u16
+}
+
+/// Returns `true` when `bc` is a leaf block under the default matcher (already honors `ignorePersistentLeaves`).
+@budget(max_heap_allocs: 0)
+pub fn BlockClass.is_leaves(bc: BlockClass) -> bool {
+    (bc.flags & BC_LEAVES) != 0u16
+}
+
+/// Returns `true` when `bc` counts as a log for detector `kind`.
+@budget(max_heap_allocs: 0)
+pub fn BlockClass.matches_log(bc: BlockClass, kind: DetectorKind) -> bool {
+    match kind {
+        .Default => bc.is_choppable(),
+        .HugeMushroom => bc.has(BC_MUSHROOM_LOG),
+        .HugeFungus => bc.has(BC_FUNGUS_LOG),
+        .ProblematicLeaves => bc.has(BC_PROB_LOG),
+    }
+}
+
+/// Returns `true` when `bc` counts as leaves for detector `kind`.
+@budget(max_heap_allocs: 0)
+pub fn BlockClass.matches_leaves(bc: BlockClass, kind: DetectorKind) -> bool {
+    match kind {
+        .Default => bc.is_leaves(),
+        .HugeMushroom => bc.has(BC_MUSHROOM_LEAF),
+        .HugeFungus => bc.has(BC_FUNGUS_LEAF),
+        .ProblematicLeaves => bc.has(BC_PROB_LEAF),
+    }
+}
+
+/// Selects the `DetectorKind` for an origin log's (original) `BlockClass`.
+///
+/// Mirrors upstream `TreeChop.initUsingAPI` registration order (last registered wins):
+/// `HugeMushroom`, `HugeFungus`, `ProblematicLeaves`.
+@budget(max_heap_allocs: 0)
+pub fn BlockClass.detector_kind(bc: BlockClass) -> DetectorKind {
+    if bc.has(BC_PROB_LOG) {
+        .ProblematicLeaves
+    } else if bc.has(BC_FUNGUS_LOG) {
+        .HugeFungus
+    } else if bc.has(BC_MUSHROOM_LOG) {
+        .HugeMushroom
+    } else {
+        .Default
+    }
+}
+
+/// Returns `true` when `bc` can be decayed via `LeavesBlock` (`distance` and `persistent` present, not in exceptions).
+@budget(max_heap_allocs: 0)
+pub fn BlockClass.should_decay(bc: BlockClass) -> bool {
+    bc.has(BC_HAS_DISTANCE) && bc.has(BC_HAS_PERSISTENT) && !bc.has(BC_LEAF_DECAY_EXC)
+}
+
+/// Persisted state of one `treechop:chopped_log` block (replaces upstream `ChoppedLogBlock.MyEntity`).
+///
+/// Stores `original_state_name` as a canonical `ns:path[k=v,...]` string (not a raw numeric ID)
+/// so world saves survive modpack registry shifts cleanly.
+@derive(Eq)
+pub struct ChoppedLogRecord {
+    /// Dimension-qualified block position.
+    pub pos: PosKey
+    /// Canonical `BlockState` name of the original unchopped log.
+    pub original_state_name: str
+    /// Number of chops applied (`1..=max_num_chops`).
+    pub chops: u8
+    /// `ChoppedLogShape` ordinal (`0..56`).
+    pub shape: u8
+    /// Unchopped radius in 1/16-block pixels (`1..=8`, default `8`).
+    pub unchopped_radius: u8
+    /// Maximum non-destructive chops (`1..=64`, default `7`).
+    pub max_num_chops: u8
+    /// Support factor contributed to tree mass (default `1.0`, finite and `>= 0.0`).
+    pub support_factor: f64
+    /// True if `dropLootOnFirstChop` already dropped this block's original-log loot (prevents dupes).
+    pub loot_dropped: bool
+    /// True when placed/stored with `waterlogged=true`.
+    pub waterlogged: bool
+}
+
+/// Clones a `ChoppedLogRecord` explicitly (Blood `0.0.22` has no `@derive(Clone)`).
+pub fn clone_chopped_record(r: ChoppedLogRecord) -> ChoppedLogRecord {
+    ChoppedLogRecord {
+        pos: r.pos
+        original_state_name: r.original_state_name.clone()
+        chops: r.chops
+        shape: r.shape
+        unchopped_radius: r.unchopped_radius
+        max_num_chops: r.max_num_chops
+        support_factor: r.support_factor
+        loot_dropped: r.loot_dropped
+        waterlogged: r.waterlogged
+    }
+}
+
+/// Returns the visual radius (`1..=8`) of `r`.
+@budget(max_heap_allocs: 0)
+pub fn ChoppedLogRecord.radius(r: ChoppedLogRecord) -> u8 {
+    compute_radius(r.unchopped_radius, r.chops)
+}
+
+/// Returns the `chops` blockstate property (`1..=7`) matching `r.radius()`.
+@budget(max_heap_allocs: 0)
+pub fn ChoppedLogRecord.visual_chops(r: ChoppedLogRecord) -> u8 {
+    visual_chops_for_radius(r.radius())
+}
+
+/// Validates all invariants of a `ChoppedLogRecord` (used on save load and `NetS2c`).
+@budget(max_heap_allocs: 0)
+pub fn chopped_record_is_valid(r: ChoppedLogRecord) -> bool {
+    if !shape_is_valid(r.shape) {
+        return false
+    }
+    if r.unchopped_radius < SHAPE_MIN_RADIUS || r.unchopped_radius > SHAPE_MAX_RADIUS {
+        return false
+    }
+    if r.max_num_chops == 0u8 || r.max_num_chops > 64u8 {
+        return false
+    }
+    if r.chops == 0u8 || r.chops > r.max_num_chops {
+        return false
+    }
+    if !std.f64.is_finite(r.support_factor) || r.support_factor < 0.0f64 || r.support_factor > 1000.0f64 {
+        return false
+    }
+    if !is_valid_state_name(r.original_state_name) {
+        return false
+    }
+    if r.original_state_name.starts_with(BLOCK_CHOPPED_LOG_ID) {
+        let len: u64 = r.original_state_name.len()
+        if len == BLOCK_CHOPPED_LOG_ID.len() || r.original_state_name.byte(BLOCK_CHOPPED_LOG_ID.len()) == 91u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Persisted per-player `SyncedChopData` entry keyed by UUID.
+@derive(Copy, Eq)
+pub struct PlayerSettingsRecord {
+    /// Player UUID.
+    pub uuid: Uuid128
+    /// Synced chop settings and `is_synced` flag.
+    pub data: SyncedChopData
+}
+
+/// Authoritative world-level store of chopped logs and per-player settings.
+pub struct TreeChopStore {
+    /// Active chopped log records keyed by `(dim, x, y, z)`.
+    pub logs: Map<PosKey, ChoppedLogRecord>
+    /// Per-player synced settings keyed by UUID.
+    pub players: Vec<PlayerSettingsRecord>
+    /// Monotonic mutation counter used to invalidate caches.
+    pub epoch: u64
+}
+
+/// Creates an empty `TreeChopStore`.
+pub fn TreeChopStore.new() -> TreeChopStore {
+    TreeChopStore {
+        logs: Map.new<PosKey, ChoppedLogRecord>()
+        players: Vec.new<PlayerSettingsRecord>()
+        epoch: 1u64
+    }
+}
+
+/// Inserts or updates a chopped log record, respecting `MAX_CHOPPED_LOG_RECORDS`.
+pub fn store_upsert_log(mut s: TreeChopStore, move rec: ChoppedLogRecord) -> bool {
+    if !chopped_record_is_valid(rec) {
+        return false
+    }
+    let key: PosKey = rec.pos
+    if !s.logs.contains(key) && s.logs.len() >= MAX_CHOPPED_LOG_RECORDS {
+        return false
+    }
+    s.logs.insert(key, move rec)
+    s.epoch += 1u64
+    true
+}
+
+/// Removes a chopped log record at `key`, returning it if present.
+pub fn store_remove_log(mut s: TreeChopStore, key: PosKey) -> Option<ChoppedLogRecord> {
+    let out: Option<ChoppedLogRecord> = s.logs.remove(key)
+    if out.is_some() {
+        s.epoch += 1u64
+    }
+    out
+}
+
+/// Returns a cloned copy of the chopped log record at `key`, if present.
+pub fn store_get_log_cloned(s: TreeChopStore, key: PosKey) -> Option<ChoppedLogRecord> {
+    match s.logs.get_view(key) {
+        .Some(v) => .Some(clone_chopped_record(v)),
+        .None => .None,
+    }
+}
+
+/// Returns `(chops, max_num_chops, support_factor)` for `key` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn store_get_log_stats(s: TreeChopStore, key: PosKey) -> Option<(u8, u8, f64)> {
+    match s.logs.get_view(key) {
+        .Some(v) => .Some((v.chops, v.max_num_chops, v.support_factor)),
+        .None => .None,
+    }
+}
+
+/// Looks up a player's `SyncedChopData` index by UUID.
+@budget(max_heap_allocs: 0)
+pub fn store_find_player(s: TreeChopStore, uuid: Uuid128) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.players.len() {
+        if s.players[i].uuid == uuid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the player's `SyncedChopData`, inserting `default_settings` (unsynced) if absent.
+pub fn store_ensure_player(mut s: TreeChopStore, uuid: Uuid128, default_settings: ChopSettings) -> Option<u64> {
+    if uuid_is_nil(uuid) {
+        return .None
+    }
+    if store_find_player(s, uuid) is .Some(idx) {
+        return .Some(idx)
+    }
+    if s.players.len() >= MAX_PLAYER_RECORDS {
+        return .None
+    }
+    let idx: u64 = s.players.len()
+    s.players.push(PlayerSettingsRecord {
+        uuid
+        data: SyncedChopData { settings: default_settings, is_synced: false }
+    })
+    .Some(idx)
+}
+
+/// Kind of queued block removal during a bounded multi-tick tree fell.
+@derive(Copy, Eq)
+pub enum FellOpKind {
+    /// Remove a log block.
+    Log
+    /// Break a leaf block (with configured credit).
+    LeafBreak
+    /// Decay a leaf block (no player/tool credit).
+    LeafDecay
+    /// Break a `leafDecayExceptions` leaf block (player credit, empty tool, matching `LeafDecayOverrides`).
+    LeafExceptionBreak
+}
+
+/// One queued block-removal operation emitted by `FellPlan` and drained at `FELL_OPS_PER_TICK`.
+@derive(Copy, Eq)
+pub struct PendingFellOp {
+    /// Dimension-qualified block position.
+    pub pos: PosKey
+    /// Expected `state_id` at `pos` when planned (guards against breaking a player's newly placed block).
+    pub expected_state_id: u32
+    /// Original `state_id` to roll loot for (equals `expected_state_id` unless `pos` is a `chopped_log`).
+    pub loot_state_id: u32
+    /// Replacement `state_id` (`0` for air, or `minecraft:water[level=0]` when waterlogged).
+    pub replace_state_id: u32
+    /// Credited player entity ID (`0` for none).
+    pub credit_player_id: u32
+    /// True when the player's main-hand tool should be credited for loot.
+    pub credit_tool: bool
+    /// True when loot should be rolled (false in Creative, when `dropLootForChoppedBlocks` is false, or already dropped).
+    pub drop_loot: bool
+    /// True when this block was a `treechop:chopped_log`.
+    pub was_chopped_log: bool
+    /// Operation kind.
+    pub kind: FellOpKind
+}
+
+/// Bounded FIFO queue of `PendingFellOp` (cursor-based to avoid O(n) front shifts).
+pub struct FellQueue {
+    /// Backing ring/list of pending ops.
+    pub items: Vec<PendingFellOp>
+    /// Next unread index in `items`.
+    pub head: u64
+}
+
+/// Creates an empty `FellQueue`.
+pub fn FellQueue.new() -> FellQueue {
+    FellQueue { items: Vec.new<PendingFellOp>(), head: 0u64 }
+}
+
+/// Returns the number of remaining queued ops.
+@budget(max_heap_allocs: 0)
+pub fn FellQueue.len(q: FellQueue) -> u64 {
+    if q.head >= q.items.len() { 0u64 } else { q.items.len() - q.head }
+}
+
+/// Clears all queued ops without freeing capacity.
+@budget(max_heap_allocs: 0)
+pub fn FellQueue.clear(mut q: FellQueue) {
+    q.items.clear()
+    q.head = 0u64
+}
+
+/// Appends `op` if under `MAX_PENDING_FELL_OPS`.
+pub fn FellQueue.push(mut q: FellQueue, op: PendingFellOp) -> bool {
+    if q.len() >= MAX_PENDING_FELL_OPS {
+        return false
+    }
+    if q.head > 0u64 && q.head == q.items.len() {
+        q.items.clear()
+        q.head = 0u64
+    } else if q.head >= 1024u64 && q.head * 2u64 >= q.items.len() {
+        let rem: u64 = q.items.len() - q.head
+        let next: Vec<PendingFellOp> = Vec.with_capacity<PendingFellOp>(rem + 64u64)
+        let i: u64 = q.head
+        while i < q.items.len() {
+            next.push(q.items[i])
+            i += 1u64
+        }
+        q.items = move next
+        q.head = 0u64
+    }
+    q.items.push(op)
+    true
+}
+
+/// Pops the next queued op, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn FellQueue.pop(mut q: FellQueue) -> Option<PendingFellOp> {
+    if q.head >= q.items.len() {
+        q.items.clear()
+        q.head = 0u64
+        return .None
+    }
+    let op: PendingFellOp = q.items[q.head]
+    q.head += 1u64
+    if q.head >= q.items.len() {
+        q.items.clear()
+        q.head = 0u64
+    }
+    .Some(op)
+}
+
+/// Cached `state_id -> BlockClass` table and `chopped_log` state-ID lookup table.
+pub struct BlockClassCache {
+    /// Map from runtime `state_id` to `BlockClass`.
+    pub by_state: Map<u32, BlockClass>
+    /// Cached `treechop:chopped_log` runtime `state_id`s indexed by `((shape * 7) + (chops - 1)) * 2 + wl` (`0` = unresolved).
+    pub chopped_state_ids: Vec<u32>
+    /// Cached `minecraft:water[level=0]` runtime `state_id` (`0` = unresolved).
+    pub water_source_state_id: u32
+    /// Cached `BlockClass` for `original_state_name` of `chopped_log` records.
+    pub by_name: Map<str, BlockClass>
+    /// Cached `xxh64` of `minecraft:item` entries matching `Namespace`/`Pattern` rules in `items_list`.
+    pub matched_item_hashes: Set<u64>
+    /// True once `matched_item_hashes` has been populated from `Data.registry_ids`.
+    pub item_registry_loaded: bool
+}
+
+/// Creates a fresh `BlockClassCache`.
+pub fn BlockClassCache.new() -> BlockClassCache {
+    BlockClassCache {
+        by_state: Map.new<u32, BlockClass>()
+        chopped_state_ids: Vec.filled<u32>(784u64, 0u32)
+        water_source_state_id: 0u32
+        by_name: Map.new<str, BlockClass>()
+        matched_item_hashes: Set.new<u64>()
+        item_registry_loaded: false
+    }
+}
+
+/// Clears classification caches (called on config reload and world load).
+pub fn BlockClassCache.invalidate(mut c: BlockClassCache) {
+    c.by_state.clear()
+    c.by_name.clear()
+    c.matched_item_hashes.clear()
+    c.item_registry_loaded = false
+    c.water_source_state_id = 0u32
+    let i: u64 = 0u64
+    while i < c.chopped_state_ids.len() {
+        c.chopped_state_ids[i] = 0u32
+        i += 1u64
+    }
+}
+
+/// Computes the `BlockClass` for a block-state string and `BlockFacts.flags` against `cfg`.
+pub fn classify_state_name(
+    cfg: CommonConfig,
+    state_name: str,
+    facts_flags: u32,
+) -> BlockClass needs { marrow.Data } {
+    if state_name.is_empty() {
+        return block_class_air()
+    }
+    let parsed: ParsedBlockState = parse_block_state_name(state_name)
+    let base: str = state_name[0u64..parsed.base_len].clone()
+    if base == "minecraft:air" || base == "minecraft:cave_air" || base == "minecraft:void_air" {
+        return block_class_air()
+    }
+    let bh: u64 = parsed.base_hash
+    let flags: u16 = 0u16
+    if (facts_flags & marrow.BLOCK_NEEDS_TOOL) != 0u32 {
+        flags = flags | BC_NEEDS_TOOL
+    }
+    let is_water_src: bool = ((facts_flags & marrow.BLOCK_FLUID_WATER) != 0u32
+        && (facts_flags & marrow.BLOCK_FLUID_SOURCE) != 0u32)
+        || parsed.waterlogged
+    if is_water_src {
+        flags = flags | BC_WATER_SOURCE
+    }
+    if parsed.has_distance {
+        flags = flags | BC_HAS_DISTANCE
+    }
+    if parsed.has_persistent {
+        flags = flags | BC_HAS_PERSISTENT
+        if parsed.persistent {
+            flags = flags | BC_PERSISTENT
+        }
+    }
+    if base == BLOCK_CHOPPED_LOG_ID {
+        flags = flags | BC_CHOPPED_LOG | BC_CHOPPABLE
+        return BlockClass {
+            flags
+            leaf_distance: 0u8
+            prop_chops: if parsed.has_chops { parsed.chops } else { 1u8 }
+            waterlogged: parsed.waterlogged
+            has_all_pipe_faces: false
+            pad: 0u16
+            base_hash: bh
+        }
+    }
+
+    let is_mush_log: bool = resource_list_matches_full(cfg.mushroom_logs, base, bh)
+    let is_mush_leaf: bool = resource_list_matches_full(cfg.mushroom_leaves, base, bh)
+    let is_fung_log: bool = resource_list_matches_full(cfg.fungus_logs, base, bh)
+    let is_fung_leaf: bool = resource_list_matches_full(cfg.fungus_leaves, base, bh)
+    let is_prob_log: bool = resource_list_matches_full(cfg.prob_logs, base, bh)
+    let is_prob_leaf: bool = resource_list_matches_full(cfg.prob_leaves, base, bh)
+    let is_decay_exc: bool = resource_list_matches_full(cfg.leaf_decay_exceptions, base, bh)
+
+    if is_mush_log { flags = flags | BC_MUSHROOM_LOG }
+    if is_mush_leaf { flags = flags | BC_MUSHROOM_LEAF }
+    if is_fung_log { flags = flags | BC_FUNGUS_LOG }
+    if is_fung_leaf { flags = flags | BC_FUNGUS_LEAF }
+    if is_prob_log { flags = flags | BC_PROB_LOG }
+    if is_prob_leaf { flags = flags | BC_PROB_LEAF }
+    if is_decay_exc { flags = flags | BC_LEAF_DECAY_EXC }
+
+    // Upstream `choppableBlocks`: `(logs.blocks \ logs.exceptions) U api_overrides`.
+    let in_logs: bool = resource_list_matches_full(cfg.logs_blocks, base, bh)
+        && !resource_list_matches_full(cfg.logs_exceptions, base, bh)
+    if in_logs || is_mush_log || is_fung_log || is_prob_log {
+        flags = flags | BC_CHOPPABLE
+    }
+
+    // Upstream `leavesBlocksAndBehaviors`:
+    // API overrides (`mushroom_leaves`, `fungus_leaves`, `prob_leaves`, `leaf_decay_exceptions`)
+    // register `TreeLeavesBehavior.PROBLEMATIC` (always true, ignores `persistent`).
+    // Default list uses `TreeLeavesBehavior.DEFAULT` (honors `ignorePersistentLeaves`).
+    let is_override_leaf: bool = is_mush_leaf || is_fung_leaf || is_prob_leaf || is_decay_exc
+    if is_override_leaf {
+        flags = flags | BC_LEAVES
+    } else {
+        let in_leaves: bool = resource_list_matches_full(cfg.leaves_blocks, base, bh)
+            && !resource_list_matches_full(cfg.leaves_exceptions, base, bh)
+        if in_leaves {
+            let blocked_persistent: bool = cfg.ignore_persistent_leaves
+                && parsed.has_persistent
+                && parsed.persistent
+            if !blocked_persistent {
+                flags = flags | BC_LEAVES
+            }
+        }
+    }
+
+    BlockClass {
+        flags
+        leaf_distance: parsed.distance
+        prop_chops: 0u8
+        waterlogged: parsed.waterlogged
+        has_all_pipe_faces: parsed.has_all_pipe_faces
+        pad: 0u16
+        base_hash: bh
+    }
+}
+
+/// Resolves and caches `BlockClass` for a runtime `state_id` using `WorldRead` and `Data`.
+pub fn cache_classify_state(
+    mut cache: BlockClassCache,
+    cfg: CommonConfig,
+    state_id: u32,
+) -> BlockClass needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 {
+        return block_class_air()
+    }
+    if state_id == marrow.BLOCK_UNLOADED {
+        return block_class_other(0u64)
+    }
+    if cache.by_state.lookup(state_id) is .Some(bc) {
+        return bc
+    }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state_id, mut buf)
+    if n <= 0i64 || n.to_u64() > 256u64 {
+        return block_class_other(0u64)
+    }
+    let name: str = try {
+        std.text.from_utf8_slice(buf[0u64..n.to_u64()])?
+    } catch {
+        std.Malformed { .. } => return block_class_other(0u64),
+    }
+    let states_in: [u32; 1] = [state_id]
+    let facts_out: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let got: u32 = marrow.WorldRead.block_facts(states_in, mut facts_out)
+    let fflags: u32 = if got > 0u32 { facts_out[0u64].flags } else { 0u32 }
+    let bc: BlockClass = classify_state_name(cfg, name, fflags)
+    if cache.by_state.len() >= BLOCK_CLASS_CACHE_CAP {
+        cache.by_state.clear()
+    }
+    cache.by_state.insert(state_id, bc)
+    bc
+}
+
+/// Resolves and caches `BlockClass` for a stored `original_state_name` string.
+pub fn cache_classify_name(
+    mut cache: BlockClassCache,
+    cfg: CommonConfig,
+    state_name: str,
+) -> BlockClass needs { marrow.Data } {
+    if cache.by_name.lookup(state_name) is .Some(bc) {
+        return bc
+    }
+    let bc: BlockClass = classify_state_name(cfg, state_name, 0u32)
+    if cache.by_name.len() >= 2048u64 {
+        cache.by_name.clear()
+    }
+    cache.by_name.insert(state_name.clone(), bc)
+    bc
+}
+
+/// Resolves and caches the runtime `state_id` for `treechop:chopped_log[chops,shape,waterlogged]`.
+pub fn cache_chopped_state_id(
+    mut cache: BlockClassCache,
+    chops: u8,
+    shape_ord: u8,
+    waterlogged: bool,
+) -> Option<u32> needs { marrow.WorldRead } {
+    let c: u8 = if chops < CHOPS_PROP_MIN {
+        CHOPS_PROP_MIN
+    } else if chops > CHOPS_PROP_MAX {
+        CHOPS_PROP_MAX
+    } else {
+        chops
+    }
+    let s: u8 = if shape_ord < SHAPE_COUNT { shape_ord } else { SHAPE_PILLAR_Y }
+    let wl: u64 = if waterlogged { 1u64 } else { 0u64 }
+    let idx: u64 = (s.to_u64() * 7u64 + (c - 1u8).to_u64()) * 2u64 + wl
+    if idx < cache.chopped_state_ids.len() && cache.chopped_state_ids[idx] != 0u32 {
+        return .Some(cache.chopped_state_ids[idx])
+    }
+    let name: str = format_chopped_log_state_name(c, s, waterlogged)
+    if marrow.WorldRead.block_state_id(name) is .Some(sid) {
+        if sid != 0u32 && idx < cache.chopped_state_ids.len() {
+            cache.chopped_state_ids[idx] = sid
+        }
+        return .Some(sid)
+    }
+    .None
+}
+
+/// Resolves and caches `minecraft:water[level=0]` for restoring waterlogged felled blocks.
+pub fn cache_water_source_state_id(mut cache: BlockClassCache) -> u32 needs { marrow.WorldRead } {
+    if cache.water_source_state_id != 0u32 {
+        return cache.water_source_state_id
+    }
+    if marrow.WorldRead.block_state_id("minecraft:water[level=0]") is .Some(sid) {
+        cache.water_source_state_id = sid
+        return sid
+    }
+    0u32
+}
+
+/// Checks `cfg.items_list` / `cfg.items_list_type` for `item_hash` (`0` = empty hand / `minecraft:air`).
+pub fn cache_item_allowed_by_list(
+    mut cache: BlockClassCache,
+    cfg: CommonConfig,
+    hashes: CachedHashes,
+    raw_item_hash: u64,
+) -> bool needs { marrow.Data } {
+    let item_hash: u64 = if raw_item_hash == 0u64 { hashes.item_air } else { raw_item_hash }
+    if cfg.items_list.has_name_rules && !cache.item_registry_loaded {
+        populate_item_name_matches(mut cache, cfg.items_list, hashes.reg_item)
+    }
+    let in_list: bool = cache.matched_item_hashes.contains(item_hash)
+        || resource_list_matches_hash_or_tag(cfg.items_list, item_hash)
+    list_type_accepts(cfg.items_list_type, in_list)
+}
+
+priv fn populate_item_name_matches(
+    mut cache: BlockClassCache,
+    list: ResourceList,
+    reg_item_hash: u64,
+) needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.registry_ids(reg_item_hash, mut empty)
+    if total < 0i64 {
+        // Registry not published yet; retry on a later call.
+        return
+    }
+    cache.item_registry_loaded = true
+    if total == 0i64 || total.to_u64() > ITEM_REGISTRY_MAX_BYTES {
+        return
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(reg_item_hash, mut buf.view_of_mut())
+    if got != total {
+        cache.item_registry_loaded = false
+        return
+    }
+    let raw: [u8] = buf.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 10u8 {
+            if i > start {
+                let line_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(raw[start..i])?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                if line_opt is .Some(line) {
+                    let h: u64 = marrow.channel_hash(line)
+                    if resource_list_matches_name(list, line, h) {
+                        let _: bool = cache.matched_item_hashes.insert(h)
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}

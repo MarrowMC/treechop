@@ -1,0 +1,1024 @@
+namespace treechop
+
+// Pure unit, property, tree-detection, conservation-fuzz, codec-corruption,
+// and `@budget(max_heap_allocs: 0)` tests for `treechop`.
+
+// ---------------------------------------------------------------------------
+// In-memory `GridWorld` harness (flat dense 3D array for zero-alloc hot tests)
+// ---------------------------------------------------------------------------
+
+priv struct GridWorld {
+    pub ox: i32
+    pub oy: i32
+    pub oz: i32
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+    pub cells: Vec<BlockSample>
+}
+
+priv fn grid_new(ox: i32, oy: i32, oz: i32, sx: i32, sy: i32, sz: i32) -> GridWorld {
+    let n: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+    GridWorld {
+        ox, oy, oz, sx, sy, sz,
+        cells: Vec.filled<BlockSample>(n, block_sample_air()),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grid_idx(g: GridWorld, p: BlockPos3) -> Option<u64> {
+    if p.x < g.ox || p.y < g.oy || p.z < g.oz {
+        return .None
+    }
+    let lx: i32 = p.x - g.ox
+    let ly: i32 = p.y - g.oy
+    let lz: i32 = p.z - g.oz
+    if lx >= g.sx || ly >= g.sy || lz >= g.sz {
+        return .None
+    }
+    let idx: u64 = (ly.to_u64() * g.sz.to_u64() + lz.to_u64()) * g.sx.to_u64() + lx.to_u64()
+    .Some(idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grid_get(g: GridWorld, p: BlockPos3) -> BlockSample {
+    match grid_idx(g, p) {
+        .Some(i) => g.cells[i],
+        .None => block_sample_air(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grid_set(mut g: GridWorld, p: BlockPos3, s: BlockSample) {
+    if grid_idx(g, p) is .Some(i) {
+        g.cells[i] = s
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_cls(flags: u16, dist: u8, prop_chops: u8) -> BlockClass {
+    BlockClass {
+        flags
+        leaf_distance: dist
+        prop_chops
+        waterlogged: false
+        has_all_pipe_faces: false
+        pad: 0u16
+        base_hash: 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_log(sid: u32) -> BlockSample {
+    let c: BlockClass = mk_cls(BC_CHOPPABLE, 0u8, 0u8)
+    BlockSample { state_id: sid, cls: c, orig_cls: c, chops: 0u8, max_chops: 7u8, support: 1.0f64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_chopped(sid: u32, chops: u8, orig_flags: u16) -> BlockSample {
+    let c: BlockClass = mk_cls(BC_CHOPPED_LOG | BC_CHOPPABLE, 0u8, chops)
+    let oc: BlockClass = mk_cls(orig_flags | BC_CHOPPABLE, 0u8, 0u8)
+    BlockSample { state_id: sid, cls: c, orig_cls: oc, chops, max_chops: 7u8, support: 1.0f64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_leaf(sid: u32, dist: u8, persistent: bool, ignore_persistent: bool) -> BlockSample {
+    let f: u16 = BC_HAS_DISTANCE | BC_HAS_PERSISTENT
+        | (if persistent { BC_PERSISTENT } else { 0u16 })
+        | (if persistent && ignore_persistent { 0u16 } else { BC_LEAVES })
+    let c: BlockClass = mk_cls(f, dist, 0u8)
+    BlockSample { state_id: sid, cls: c, orig_cls: c, chops: 0u8, max_chops: 0u8, support: 0.0f64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_special_log(sid: u32, extra: u16) -> BlockSample {
+    let c: BlockClass = mk_cls(BC_CHOPPABLE | extra, 0u8, 0u8)
+    BlockSample { state_id: sid, cls: c, orig_cls: c, chops: 0u8, max_chops: 7u8, support: 1.0f64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_special_leaf(sid: u32, extra: u16) -> BlockSample {
+    let c: BlockClass = mk_cls(BC_LEAVES | extra, 0u8, 0u8)
+    BlockSample { state_id: sid, cls: c, orig_cls: c, chops: 0u8, max_chops: 0u8, support: 0.0f64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn detect_grid_zero_alloc(
+    g: GridWorld,
+    mut sc: DetectScratch,
+    origin: BlockPos3,
+    max_logs: u32,
+    max_leaves: u32,
+    max_dist: u32,
+    params: ChopCountParams,
+    opts: DetectOptions,
+) -> DetectSummary {
+    scan_begin(mut sc, origin, max_logs, max_leaves, max_dist, params, opts)
+    while scan_next_query(mut sc) is .Some(q) {
+        scan_feed(mut sc, grid_get(g, q))
+    }
+    scan_summary(sc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plan_chops_grid_zero_alloc(
+    g: GridWorld,
+    mut sc: DetectScratch,
+    target: BlockPos3,
+    num_chops: i32,
+    seed: u64,
+) -> u64 {
+    chop_plan_begin(mut sc, target, num_chops, seed)
+    while scan_next_query(mut sc) is .Some(q) {
+        scan_feed(mut sc, grid_get(g, q))
+    }
+    sc.chops_len
+}
+
+priv fn scratch_has_log(sc: DetectScratch, p: BlockPos3) -> bool {
+    let i: u64 = 0u64
+    while i < sc.logs_len {
+        if sc.logs[i] == p { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn scratch_has_leaf(sc: DetectScratch, p: BlockPos3) -> bool {
+    let i: u64 = 0u64
+    while i < sc.leaves_len {
+        if sc.leaves[i] == p { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn full_opts(must_leaves: bool, fls: FellLeavesStrategy) -> DetectOptions {
+    DetectOptions {
+        must_have_leaves: must_leaves
+        fell_leaves_strategy: fls
+        quick_proper_only: false
+        collect_leaves: true
+        incoming_chops_for_early_stop: 0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Shapes, state keys, and `MCNT` / `MSH2` / `MBSP` content registration
+// ---------------------------------------------------------------------------
+
+test "shapes_all_56_and_64_open_sides_and_392_boxes" {
+    let seen_masks: [bool; 64] = [false; 64]
+    let seen_keys: [bool; 512] = [false; 512]
+    let csv_parts: Vec<str> = SHAPE_ENUM_VALUES_CSV.split(",")
+    assert csv_parts.len() == 56u64
+
+    let s: u8 = 0u8
+    while s < SHAPE_COUNT {
+        assert shape_is_valid(s)
+        assert csv_parts[s.to_u64()] == shape_name(s)
+        let mask: u8 = shape_open_sides(s)
+        assert mask < 64u8
+        assert !seen_masks[mask.to_u64()]
+        seen_masks[mask.to_u64()] = true
+        assert shape_for_open_sides(mask) == s
+
+        // Radius 8 is always the full 16x16x16 cube.
+        let full: PixelBox = shape_bounding_box(s, 8u8)
+        assert full == PixelBox { min_x: 0u8, min_y: 0u8, min_z: 0u8, max_x: 16u8, max_y: 16u8, max_z: 16u8 }
+
+        let c: u8 = 1u8
+        while c <= 7u8 {
+            let pb: PixelBox = shape_bounding_box(s, 8u8 - c)
+            assert pb.min_x < pb.max_x && pb.max_x <= 16u8
+            assert pb.min_y < pb.max_y && pb.max_y <= 16u8
+            assert pb.min_z < pb.max_z && pb.max_z <= 16u8
+            let sk: u16 = shape_state_key(c, s)
+            assert sk <= 446u16 && sk <= content.MSH2_MAX_STATE_KEY
+            assert !seen_keys[sk.to_u64()]
+            seen_keys[sk.to_u64()] = true
+            c += 1u8
+        }
+        s += 1u8
+    }
+    assert !shape_is_valid(56u8)
+
+    // Exact 8 upstream fallback open-side masks.
+    assert shape_for_open_sides(0u8) == SHAPE_PILLAR_Y
+    assert shape_for_open_sides(63u8) == SHAPE_PILLAR_Y
+    assert shape_for_open_sides(62u8) == SHAPE_PILLAR_Y
+    assert shape_for_open_sides(61u8) == SHAPE_PILLAR_Y
+    assert shape_for_open_sides(55u8) == SHAPE_PILLAR_Z
+    assert shape_for_open_sides(59u8) == SHAPE_PILLAR_Z
+    assert shape_for_open_sides(31u8) == SHAPE_PILLAR_X
+    assert shape_for_open_sides(47u8) == SHAPE_PILLAR_X
+
+    // Spot-check PILLAR_Y and 2x2 CORNER_NW progressive narrowing.
+    assert shape_bounding_box(SHAPE_PILLAR_Y, 7u8) == PixelBox { min_x: 1u8, min_y: 0u8, min_z: 1u8, max_x: 15u8, max_y: 16u8, max_z: 15u8 }
+    assert shape_bounding_box(SHAPE_PILLAR_Y, 1u8) == PixelBox { min_x: 7u8, min_y: 0u8, min_z: 7u8, max_x: 9u8, max_y: 16u8, max_z: 9u8 }
+    assert shape_bounding_box(SHAPE_CORNER_NW, 5u8) == PixelBox { min_x: 6u8, min_y: 0u8, min_z: 6u8, max_x: 16u8, max_y: 16u8, max_z: 16u8 }
+    assert shape_bounding_box(SHAPE_CORNER_SE, 5u8) == PixelBox { min_x: 0u8, min_y: 0u8, min_z: 0u8, max_x: 10u8, max_y: 16u8, max_z: 10u8 }
+    assert format_chopped_log_state_name(3u8, SHAPE_PILLAR_Y, false) == "treechop:chopped_log[chops=3,shape=pillar,waterlogged=false]"
+    assert format_chopped_log_state_name(7u8, SHAPE_CORNER_NW, true) == "treechop:chopped_log[chops=7,shape=corner_nw,waterlogged=true]"
+    assert compute_radius(8u8, 3u8) == 5u8
+    assert compute_radius(8u8, 12u8) == 1u8
+    assert visual_chops_for_radius(compute_radius(4u8, 1u8)) == 5u8
+}
+
+test "content_pack_mcnt_msh2_mbsp_roundtrip" {
+    let raw: Vec<u8> = build_content_defs()
+    let sl: [u8] = raw.view_of()
+    assert content.verify_header(sl).is_ok()
+    assert content.verify_digest(sl).is_ok()
+    let .Ok(view) = content.ContentPackView.open(sl) else {
+        assert false
+        return
+    }
+    assert view.count(content.TBL_BLOCK) == 1u32
+    // Upstream registers NO BlockItem for `treechop:chopped_log`.
+    assert view.count(content.TBL_ITEM) == 0u32
+    assert view.count(content.TBL_SOUND) == 1u32
+    assert view.count(content.TBL_KEYBIND) == 3u32
+    assert view.count(content.TBL_STATE_PROP) == 2u32
+    assert view.state_prop_link_count() == 2u32
+
+    let bh: u64 = content.id_hash(MOD_ID, BLOCK_CHOPPED_LOG_PATH)
+    assert bh == marrow.channel_hash(BLOCK_CHOPPED_LOG_ID)
+    assert bh == prim.id_hash_full(BLOCK_CHOPPED_LOG_ID)
+    let .Some(bd) = content.find_block(sl, bh) else {
+        assert false
+        return
+    }
+    assert bd.hardness == 2.0f32
+    assert bd.blast_res == 2.0f32
+    assert bd.tool_kind_mask == content.TOOL_AXE
+    assert bd.render_layer == content.RENDER_CUTOUT
+    assert (bd.flags & content.BLK_WATERLOGGABLE) != 0u32
+    assert (bd.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+    assert (bd.flags & content.BLK_TICKLESS) == 0u32
+    assert (bd.flags & content.BLK_OPAQUE) == 0u32
+    assert bd.state_bits == content.STATE_WATERLOGGED
+    assert bd.map_color == CHOPPED_LOG_MAP_COLOR
+
+    // Verify `MSH2` contains (392 + 1 default) * 3 channels = 1179 entries and exact boxes.
+    let msh2: [u8] = content.mcnt_msh2_slice(sl)
+    assert content.msh2_verify(msh2)
+    assert content.msh2_entry_count(msh2) == (392u32 + 1u32) * 3u32
+    let sk_nw3: u16 = shape_state_key(3u8, SHAPE_CORNER_NW)
+    let .Some((off, cnt)) = content.msh2_lookup_channel(msh2, 0u32, sk_nw3, content.MSH2_CH_COLLISION) else {
+        assert false
+        return
+    }
+    assert cnt == 1u32
+    let .Some(qb) = content.msh2_read_box(msh2, off, 0u32) else {
+        assert false
+        return
+    }
+    assert qb == content.QuarterBox.from_pixels(6i16, 0i16, 6i16, 16i16, 16i16, 16i16)
+
+    // Verify sound and keybinds.
+    assert content.find_sound(sl, content.id_hash(MOD_ID, SOUND_CHOP_WOOD_PATH)).is_some()
+    let .Some(kb_open) = content.find_keybind(sl, content.id_hash(MOD_ID, KEYBIND_OPEN_SETTINGS)) else {
+        assert false
+        return
+    }
+    assert kb_open.default_key == 78u16
+    let .Some(kb_tog) = content.find_keybind(sl, content.id_hash(MOD_ID, KEYBIND_TOGGLE_CHOPPING)) else {
+        assert false
+        return
+    }
+    assert kb_tog.default_key == 0u16
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact `ChopCounting` math (all 132 cells of upstream README tables!)
+// ---------------------------------------------------------------------------
+
+priv fn check_log_row(rounding: Rounder, a: f64, expected: [i32; 11]) {
+    let sizes: [i32; 11] = [1i32, 2i32, 3i32, 5i32, 8i32, 10i32, 20i32, 50i32, 100i32, 200i32, 1000i32]
+    let p: ChopCountParams = ChopCountParams {
+        algorithm: .Logarithmic
+        rounding
+        can_require_more_than_blocks: false
+        logarithmic_a: a
+        linear_m: 1.0f64
+        linear_b: 0.0f64
+    }
+    let i: u64 = 0u64
+    while i < 11u64 {
+        assert calculate_chops(p, sizes[i]) == expected[i]
+        i += 1u64
+    }
+}
+
+test "chop_counting_matches_upstream_readme_tables_and_linear" {
+    // DOWN
+    check_log_row(.Down, 1.0f64,  [1i32, 1i32, 2i32, 2i32, 3i32, 3i32, 3i32, 4i32, 5i32, 6i32, 7i32])
+    check_log_row(.Down, 10.0f64, [1i32, 1i32, 2i32, 4i32, 6i32, 7i32, 11i32, 18i32, 24i32, 31i32, 47i32])
+    check_log_row(.Down, 30.0f64, [1i32, 1i32, 2i32, 4i32, 7i32, 8i32, 15i32, 30i32, 44i32, 61i32, 107i32])
+    check_log_row(.Down, 80.0f64, [1i32, 1i32, 2i32, 4i32, 7i32, 9i32, 18i32, 39i32, 65i32, 100i32, 209i32])
+    // NEAREST
+    check_log_row(.Nearest, 1.0f64,  [1i32, 2i32, 2i32, 3i32, 3i32, 3i32, 4i32, 5i32, 6i32, 6i32, 8i32])
+    check_log_row(.Nearest, 10.0f64, [1i32, 2i32, 3i32, 4i32, 6i32, 7i32, 12i32, 19i32, 25i32, 31i32, 47i32])
+    check_log_row(.Nearest, 30.0f64, [1i32, 2i32, 3i32, 5i32, 7i32, 9i32, 16i32, 30i32, 45i32, 62i32, 107i32])
+    check_log_row(.Nearest, 80.0f64, [1i32, 2i32, 3i32, 5i32, 8i32, 10i32, 18i32, 39i32, 65i32, 101i32, 209i32])
+    // UP
+    check_log_row(.Up, 1.0f64,  [1i32, 2i32, 3i32, 3i32, 4i32, 4i32, 4i32, 5i32, 6i32, 7i32, 8i32])
+    check_log_row(.Up, 10.0f64, [1i32, 2i32, 3i32, 5i32, 7i32, 8i32, 12i32, 19i32, 25i32, 32i32, 48i32])
+    check_log_row(.Up, 30.0f64, [1i32, 2i32, 3i32, 5i32, 8i32, 9i32, 16i32, 31i32, 45i32, 62i32, 108i32])
+    check_log_row(.Up, 80.0f64, [1i32, 2i32, 3i32, 5i32, 8i32, 10i32, 19i32, 40i32, 66i32, 101i32, 210i32])
+
+    // Extreme a = 0 -> always 1 chop; support <= 0 -> 0.
+    let p0: ChopCountParams = ChopCountParams { logarithmic_a: 0.0f64, ..ChopCountParams.defaults() }
+    assert calculate_chops(p0, 0i32) == 0i32
+    assert calculate_chops(p0, 1i32) == 1i32
+    assert calculate_chops(p0, 5000i32) == 1i32
+
+    // Linear: 0.5 * 100 + 0 = 50; 0 * x + 8 with/without canRequireMoreChopsThanBlocks.
+    let lin: ChopCountParams = ChopCountParams {
+        algorithm: .Linear
+        rounding: .Nearest
+        can_require_more_than_blocks: false
+        logarithmic_a: 10.0f64
+        linear_m: 0.5f64
+        linear_b: 0.0f64
+    }
+    assert calculate_chops(lin, 100i32) == 50i32
+    assert calculate_chops(lin, 3i32) == 2i32 // Java Math.round(1.5) == 2
+
+    let fixed8_cap: ChopCountParams = ChopCountParams {
+        algorithm: .Linear, rounding: .Nearest, can_require_more_than_blocks: false,
+        logarithmic_a: 10.0f64, linear_m: 0.0f64, linear_b: 8.0f64,
+    }
+    let fixed8_free: ChopCountParams = ChopCountParams { can_require_more_than_blocks: true, ..fixed8_cap }
+    assert calculate_chops(fixed8_cap, 3i32) == 3i32
+    assert calculate_chops(fixed8_free, 3i32) == 8i32
+    assert calculate_chops(fixed8_free, 500i32) == 8i32
+
+    // Negative intercept clamps to >= 1.
+    let neg: ChopCountParams = ChopCountParams { linear_b: -50.0f64, ..lin }
+    assert calculate_chops(neg, 5i32) == 1i32
+
+    // NaN parameter falls back cleanly to default a = 10.0.
+    let nan_val: f64 = std.f64.from_bits(0x7FF8_0000_0000_0001u64)
+    let p_nan: ChopCountParams = ChopCountParams { logarithmic_a: nan_val, ..ChopCountParams.defaults() }
+    assert calculate_chops(p_nan, 10i32) == 7i32
+
+    // Cache matches direct calculation, handles > 1024, and resets cleanly on reload.
+    let cache: ChopCountCache = ChopCountCache.new(ChopCountParams.defaults())
+    assert cache.get(10i32) == 7i32
+    assert cache.get(2000i32) == calculate_chops(ChopCountParams.defaults(), 2000i32)
+    cache.reset(fixed8_free)
+    assert cache.get(10i32) == 8i32
+    assert cache.get(3i32) == 8i32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Matcher, regex (including ReDoS safety), blockstate parser, stripped IDs
+// ---------------------------------------------------------------------------
+
+test "resource_matcher_regex_and_stripped_states" {
+    let .Some(r_bare) = parse_resource_rule("oak_log") else { assert false; return }
+    assert r_bare.kind == .Single && r_bare.text == "minecraft:oak_log"
+    let .Some(r_tag) = parse_resource_rule("  #minecraft:logs ") else { assert false; return }
+    assert r_tag.kind == .Tag && r_tag.text == "minecraft:logs"
+    let .Some(r_ns) = parse_resource_rule("@lumberjack") else { assert false; return }
+    assert r_ns.kind == .Namespace && r_ns.text == "lumberjack"
+    let .Some(r_rx) = parse_resource_rule("tropicraft:.*_log(_.*)?") else { assert false; return }
+    assert r_rx.kind == .Pattern
+    assert parse_resource_rule("").is_none()
+    assert parse_resource_rule("bad:(").is_none()
+    assert parse_resource_rule("#").is_none()
+    assert parse_resource_rule("@BAD").is_none()
+
+    assert regex_match_full("tropicraft:.*_log(_.*)?", "tropicraft:palm_log")
+    assert regex_match_full("tropicraft:.*_log(_.*)?", "tropicraft:palm_log_stripped")
+    assert !regex_match_full("tropicraft:.*_log(_.*)?", "tropicraft:palm_logs")
+    assert regex_match_full("pamhc2trees:pam[a-z]+", "pamhc2trees:pamapple")
+    assert !regex_match_full("pamhc2trees:pam[a-z]+", "pamhc2trees:pam")
+    assert !regex_match_full("pamhc2trees:pam[a-z]+", "pamhc2trees:pam1")
+    assert regex_match_full("mod:(oak|birch)_log", "mod:birch_log")
+    assert !regex_match_full("mod:(oak|birch)_log", "mod:spruce_log")
+    // ReDoS guard: must return false quickly without hanging or overflowing stack.
+    assert !regex_match_full("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!")
+
+    let bl: ResourceList = parse_resource_list(DEFAULT_BLACKLIST_ITEMS)
+    assert bl.has_name_rules
+    assert resource_list_matches_name(bl, "lumberjack:iron_lumberaxe", marrow.channel_hash("lumberjack:iron_lumberaxe"))
+    assert resource_list_matches_name(bl, "mekanism:atomic_disassembler", marrow.channel_hash("mekanism:atomic_disassembler"))
+    assert !resource_list_matches_name(bl, "minecraft:diamond_axe", marrow.channel_hash("minecraft:diamond_axe"))
+
+    let ps: ParsedBlockState = parse_block_state_name("minecraft:oak_leaves[distance=3,persistent=true,waterlogged=false]")
+    assert ps.base_hash == marrow.channel_hash("minecraft:oak_leaves")
+    assert ps.has_distance && ps.distance == 3u8
+    assert ps.has_persistent && ps.persistent
+    assert !ps.waterlogged
+
+    assert is_valid_state_name("minecraft:oak_log[axis=y]")
+    assert is_valid_state_name("minecraft:stone")
+    assert !is_valid_state_name("oak_log")
+    assert !is_valid_state_name("minecraft:oak_log[]")
+    assert !is_valid_state_name("minecraft:oak_log[axis=]")
+    assert !is_valid_state_name("minecraft:oak_log[axis=y,]")
+    assert !is_valid_state_name("minecraft:oak_log[axis=y")
+
+    // Stripped-state candidates across vanilla 26.4.1 (incl. pale_oak, cherry, mangrove, fungi, bamboo), mushroom, modded.
+    assert stripped_state_candidate("minecraft:oak_log[axis=x]", false, true) == "minecraft:stripped_oak_log[axis=x]"
+    assert stripped_state_candidate("minecraft:pale_oak_log[axis=y]", false, true) == "minecraft:stripped_pale_oak_log[axis=y]"
+    assert stripped_state_candidate("minecraft:cherry_wood[axis=z]", false, true) == "minecraft:stripped_cherry_wood[axis=z]"
+    assert stripped_state_candidate("minecraft:mangrove_log[axis=y]", false, true) == "minecraft:stripped_mangrove_log[axis=y]"
+    assert stripped_state_candidate("minecraft:crimson_stem[axis=y]", false, true) == "minecraft:stripped_crimson_stem[axis=y]"
+    assert stripped_state_candidate("minecraft:warped_hyphae[axis=y]", false, true) == "minecraft:stripped_warped_hyphae[axis=y]"
+    assert stripped_state_candidate("minecraft:bamboo_block[axis=y]", false, true) == "minecraft:stripped_bamboo_block[axis=y]"
+    assert stripped_state_candidate("minecraft:stripped_birch_log[axis=y]", false, true) == "minecraft:stripped_birch_log[axis=y]"
+    assert stripped_state_candidate(
+        "minecraft:mushroom_stem[down=true,east=true,north=true,south=true,up=true,west=true]",
+        true,
+        true,
+    ) == "minecraft:mushroom_stem[down=false,east=false,north=false,south=false,up=false,west=false]"
+    assert stripped_state_candidate("mymod:redwood_log[axis=y]", false, true) == "mymod:stripped_redwood_log[axis=y]"
+    assert stripped_state_candidate("minecraft:chorus_plant", false, true) == "minecraft:chorus_plant"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Full tree-detection suite
+// ---------------------------------------------------------------------------
+
+test "detect_oak_tree_and_mid_trunk_stump_and_lil_bush" {
+    let g: GridWorld = grid_new(-6i32, 0i32, -6i32, 13i32, 12i32, 13i32)
+    let y: i32 = 1i32
+    while y <= 5i32 {
+        grid_set(mut g, bpos(0i32, y, 0i32), mk_log(1u32))
+        y += 1i32
+    }
+    // Canopy around y=4..6 with exact Manhattan distance to trunk.
+    let expected_leaves: u64 = 0u64
+    let ly: i32 = 4i32
+    while ly <= 6i32 {
+        let lx: i32 = -2i32
+        while lx <= 2i32 {
+            let lz: i32 = -2i32
+            while lz <= 2i32 {
+                if !(lx == 0i32 && lz == 0i32 && ly <= 5i32) {
+                    let ax: i32 = if lx < 0i32 { -lx } else { lx }
+                    let az: i32 = if lz < 0i32 { -lz } else { lz }
+                    let dy: i32 = if ly == 6i32 { 1i32 } else { 0i32 }
+                    let d: i32 = ax + az + dy
+                    if d <= 3i32 {
+                        grid_set(mut g, bpos(lx, ly, lz), mk_leaf(2u32, d.to_u8(), false, true))
+                        expected_leaves += 1u64
+                    }
+                }
+                lz += 1i32
+            }
+            lx += 1i32
+        }
+        ly += 1i32
+    }
+
+    let sc: DetectScratch = DetectScratch.new(128u32, 256u32)
+    let params: ChopCountParams = ChopCountParams.defaults()
+    let sum: DetectSummary = detect_grid_zero_alloc(g, mut sc, bpos(0i32, 1i32, 0i32), 128u32, 256u32, 7u32, params, full_opts(true, .Decay))
+    assert sum.is_proper
+    assert sum.log_count == 5u64
+    assert sum.has_leaves
+    assert sum.leaf_count == expected_leaves
+
+    // Chopping at y=3 leaves stump y=1,2 untouched (HORIZONTAL_AND_ABOVE never descends).
+    let mid: DetectSummary = detect_grid_zero_alloc(g, mut sc, bpos(0i32, 3i32, 0i32), 128u32, 256u32, 7u32, params, full_opts(true, .Decay))
+    assert mid.is_proper
+    assert mid.log_count == 3u64
+    assert !scratch_has_log(sc, bpos(0i32, 1i32, 0i32))
+    assert !scratch_has_log(sc, bpos(0i32, 2i32, 0i32))
+
+    // Already-chopped block below y=3 IS pulled into `base` via 26-neighbor `makeTreeBase`.
+    grid_set(mut g, bpos(0i32, 2i32, 0i32), mk_chopped(9u32, 2u8, BC_CHOPPABLE))
+    let linked: DetectSummary = detect_grid_zero_alloc(g, mut sc, bpos(0i32, 3i32, 0i32), 128u32, 256u32, 7u32, params, full_opts(true, .Decay))
+    assert linked.base_count == 2u64
+    assert linked.base_chops == 2i32
+    assert linked.log_count == 4u64
+
+    // Single-log bush (`canBeLil`): proper when `DECAY`/`BREAK`, NOT proper when `IGNORE`.
+    let bush: GridWorld = grid_new(-2i32, 0i32, -2i32, 5i32, 5i32, 5i32)
+    grid_set(mut bush, bpos(0i32, 1i32, 0i32), mk_log(1u32))
+    grid_set(mut bush, bpos(0i32, 2i32, 0i32), mk_leaf(2u32, 1u8, false, true))
+    assert detect_grid_zero_alloc(bush, mut sc, bpos(0i32, 1i32, 0i32), 64u32, 64u32, 7u32, params, full_opts(true, .Decay)).is_proper
+    assert !detect_grid_zero_alloc(bush, mut sc, bpos(0i32, 1i32, 0i32), 64u32, 64u32, 7u32, params, full_opts(true, .Ignore)).is_proper
+}
+
+test "detect_2x2_giant_and_chop_spilling_and_3x3_surrounded" {
+    let g: GridWorld = grid_new(-4i32, 0i32, -4i32, 10i32, 16i32, 10i32)
+    let y: i32 = 1i32
+    while y <= 10i32 {
+        grid_set(mut g, bpos(0i32, y, 0i32), mk_log(1u32))
+        grid_set(mut g, bpos(1i32, y, 0i32), mk_log(1u32))
+        grid_set(mut g, bpos(0i32, y, 1i32), mk_log(1u32))
+        grid_set(mut g, bpos(1i32, y, 1i32), mk_log(1u32))
+        y += 1i32
+    }
+    grid_set(mut g, bpos(0i32, 11i32, 0i32), mk_leaf(2u32, 1u8, false, true))
+
+    let sc: DetectScratch = DetectScratch.new(256u32, 256u32)
+    let params: ChopCountParams = ChopCountParams.defaults()
+    let sum: DetectSummary = detect_grid_zero_alloc(g, mut sc, bpos(0i32, 1i32, 0i32), 256u32, 256u32, 7u32, params, full_opts(true, .Decay))
+    assert sum.is_proper
+    assert sum.log_count == 40u64
+
+    // Request 10 chops on (0,1,0): 7 go to (0,1,0), remaining 3 spill to a neighbor!
+    let n: u64 = plan_chops_grid_zero_alloc(g, mut sc, bpos(0i32, 1i32, 0i32), 10i32, 42u64)
+    assert n == 2u64
+    assert sc.chops_out[0u64].pos == bpos(0i32, 1i32, 0i32)
+    assert sc.chops_out[0u64].num_chops == 7u8
+    assert sc.chops_out[1u64].pos != bpos(0i32, 1i32, 0i32)
+    assert sc.chops_out[1u64].num_chops == 3u8
+
+    // 3x3 trunk: center (0,1,0) is surrounded on W/N/E/S, so unchopped center is skipped!
+    let g3: GridWorld = grid_new(-3i32, 0i32, -3i32, 7i32, 6i32, 7i32)
+    let dx: i32 = -1i32
+    while dx <= 1i32 {
+        let dz: i32 = -1i32
+        while dz <= 1i32 {
+            grid_set(mut g3, bpos(dx, 1i32, dz), mk_log(1u32))
+            grid_set(mut g3, bpos(dx, 2i32, dz), mk_log(1u32))
+            dz += 1i32
+        }
+        dx += 1i32
+    }
+    grid_set(mut g3, bpos(0i32, 3i32, 0i32), mk_leaf(2u32, 1u8, false, true))
+    let _: DetectSummary = detect_grid_zero_alloc(g3, mut sc, bpos(0i32, 1i32, 0i32), 64u32, 64u32, 7u32, params, full_opts(true, .Decay))
+    let n3: u64 = plan_chops_grid_zero_alloc(g3, mut sc, bpos(0i32, 1i32, 0i32), 1i32, 7u64)
+    assert n3 == 1u64
+    assert sc.chops_out[0u64].pos != bpos(0i32, 1i32, 0i32)
+}
+
+test "detect_diagonal_acacia_mushroom_fungus_and_problematic" {
+    let sc: DetectScratch = DetectScratch.new(256u32, 256u32)
+    let params: ChopCountParams = ChopCountParams.defaults()
+
+    // Diagonal acacia / cherry with two forked 3D-diagonal branches.
+    let ac: GridWorld = grid_new(-6i32, 0i32, -6i32, 13i32, 12i32, 13i32)
+    grid_set(mut ac, bpos(0i32, 1i32, 0i32), mk_log(1u32))
+    grid_set(mut ac, bpos(0i32, 2i32, 0i32), mk_log(1u32))
+    grid_set(mut ac, bpos(1i32, 3i32, 1i32), mk_log(1u32))
+    grid_set(mut ac, bpos(2i32, 4i32, 2i32), mk_log(1u32))
+    grid_set(mut ac, bpos(-1i32, 3i32, 0i32), mk_log(1u32))
+    grid_set(mut ac, bpos(-2i32, 4i32, -1i32), mk_log(1u32))
+    grid_set(mut ac, bpos(2i32, 5i32, 2i32), mk_leaf(2u32, 1u8, false, true))
+    grid_set(mut ac, bpos(-2i32, 5i32, -1i32), mk_leaf(2u32, 1u8, false, true))
+    let sa: DetectSummary = detect_grid_zero_alloc(ac, mut sc, bpos(0i32, 1i32, 0i32), 128u32, 128u32, 7u32, params, full_opts(true, .Decay))
+    assert sa.is_proper && sa.log_count == 6u64 && sa.leaf_count == 2u64
+
+    // Huge red mushroom: drooping diagonal-down cap reached via `ADJACENTS_AND_BELOW` (max dist 5).
+    let mu: GridWorld = grid_new(-6i32, 0i32, -6i32, 13i32, 10i32, 13i32)
+    grid_set(mut mu, bpos(0i32, 1i32, 0i32), mk_special_log(10u32, BC_MUSHROOM_LOG))
+    grid_set(mut mu, bpos(0i32, 2i32, 0i32), mk_special_log(10u32, BC_MUSHROOM_LOG))
+    grid_set(mut mu, bpos(0i32, 3i32, 0i32), mk_special_log(10u32, BC_MUSHROOM_LOG))
+    grid_set(mut mu, bpos(0i32, 4i32, 0i32), mk_special_leaf(11u32, BC_MUSHROOM_LEAF))
+    grid_set(mut mu, bpos(1i32, 4i32, 0i32), mk_special_leaf(11u32, BC_MUSHROOM_LEAF))
+    // Diagonal-down skirt (NOT cardinally adjacent to (1,4,0)!).
+    grid_set(mut mu, bpos(2i32, 3i32, 0i32), mk_special_leaf(11u32, BC_MUSHROOM_LEAF))
+    grid_set(mut mu, bpos(2i32, 2i32, 0i32), mk_special_leaf(11u32, BC_MUSHROOM_LEAF))
+    // Adjacent oak log must NOT be pulled into a HugeMushroom detector!
+    grid_set(mut mu, bpos(-1i32, 1i32, 0i32), mk_log(1u32))
+    let sm: DetectSummary = detect_grid_zero_alloc(mu, mut sc, bpos(0i32, 1i32, 0i32), 128u32, 128u32, 7u32, params, full_opts(true, .Decay))
+    assert sm.profile.kind == .HugeMushroom
+    assert sm.is_proper && sm.log_count == 3u64 && sm.leaf_count == 4u64
+    assert scratch_has_leaf(sc, bpos(2i32, 2i32, 0i32))
+    assert !scratch_has_log(sc, bpos(-1i32, 1i32, 0i32))
+
+    // Huge fungus: `wart_block` + `shroomlight`, max dist 6, ignores block at dist 7.
+    let fu: GridWorld = grid_new(-1i32, 0i32, -1i32, 12i32, 8i32, 3i32)
+    grid_set(mut fu, bpos(0i32, 1i32, 0i32), mk_special_log(20u32, BC_FUNGUS_LOG))
+    grid_set(mut fu, bpos(0i32, 2i32, 0i32), mk_special_log(20u32, BC_FUNGUS_LOG))
+    let fx: i32 = 1i32
+    while fx <= 8i32 {
+        grid_set(mut fu, bpos(fx, 2i32, 0i32), mk_special_leaf(21u32, BC_FUNGUS_LEAF))
+        fx += 1i32
+    }
+    let sf: DetectSummary = detect_grid_zero_alloc(fu, mut sc, bpos(0i32, 1i32, 0i32), 128u32, 128u32, 7u32, params, full_opts(true, .Decay))
+    assert sf.profile.kind == .HugeFungus
+    assert sf.is_proper && sf.log_count == 2u64 && sf.leaf_count == 6u64
+    assert !scratch_has_leaf(sc, bpos(7i32, 2i32, 0i32))
+
+    // ProblematicLeaves: diagonal-up leaf chain via `All26` + `ShortestPath`, max dist 7.
+    let pr: GridWorld = grid_new(-1i32, 0i32, -1i32, 12i32, 12i32, 3i32)
+    grid_set(mut pr, bpos(0i32, 1i32, 0i32), mk_special_log(30u32, BC_PROB_LOG))
+    let k: i32 = 1i32
+    while k <= 8i32 {
+        grid_set(mut pr, bpos(k, 1i32 + k, 0i32), mk_special_leaf(31u32, BC_PROB_LEAF))
+        k += 1i32
+    }
+    let sp: DetectSummary = detect_grid_zero_alloc(pr, mut sc, bpos(0i32, 1i32, 0i32), 128u32, 128u32, 7u32, params, full_opts(true, .Decay))
+    assert sp.profile.kind == .ProblematicLeaves
+    assert sp.is_proper && sp.leaf_count == 7u64
+    assert !scratch_has_leaf(sc, bpos(8i32, 9i32, 0i32))
+}
+
+test "detect_two_adjacent_trees_and_player_log_house" {
+    let sc: DetectScratch = DetectScratch.new(256u32, 256u32)
+    let params: ChopCountParams = ChopCountParams.defaults()
+
+    // Tree A at x=0, Tree B at x=4, touching canopy at y=3: x=1(d=1), x=2(d=2), x=3(d=1).
+    let g: GridWorld = grid_new(-2i32, 0i32, -2i32, 10i32, 6i32, 5i32)
+    let y: i32 = 1i32
+    while y <= 3i32 {
+        grid_set(mut g, bpos(0i32, y, 0i32), mk_log(1u32))
+        grid_set(mut g, bpos(4i32, y, 0i32), mk_log(1u32))
+        y += 1i32
+    }
+    grid_set(mut g, bpos(1i32, 3i32, 0i32), mk_leaf(2u32, 1u8, false, true))
+    grid_set(mut g, bpos(2i32, 3i32, 0i32), mk_leaf(2u32, 2u8, false, true))
+    grid_set(mut g, bpos(3i32, 3i32, 0i32), mk_leaf(2u32, 1u8, false, true))
+    grid_set(mut g, bpos(5i32, 3i32, 0i32), mk_leaf(2u32, 1u8, false, true))
+
+    let sa: DetectSummary = detect_grid_zero_alloc(g, mut sc, bpos(0i32, 1i32, 0i32), 128u32, 128u32, 7u32, params, full_opts(true, .Decay))
+    assert sa.is_proper && sa.log_count == 3u64
+    assert !scratch_has_log(sc, bpos(4i32, 1i32, 0i32))
+    assert scratch_has_leaf(sc, bpos(1i32, 3i32, 0i32))
+    assert scratch_has_leaf(sc, bpos(2i32, 3i32, 0i32))
+    assert !scratch_has_leaf(sc, bpos(3i32, 3i32, 0i32))
+    assert !scratch_has_leaf(sc, bpos(5i32, 3i32, 0i32))
+
+    // Player wooden log house with decorative `persistent=true` leaves.
+    let house: GridWorld = grid_new(0i32, 0i32, 0i32, 8i32, 6i32, 8i32)
+    let hx: i32 = 1i32
+    while hx <= 5i32 {
+        let hy: i32 = 1i32
+        while hy <= 4i32 {
+            grid_set(mut house, bpos(hx, hy, 1i32), mk_log(1u32))
+            hy += 1i32
+        }
+        // Persistent hedge leaves touching the log wall.
+        grid_set(mut house, bpos(hx, 1i32, 2i32), mk_leaf(3u32, 1u8, true, true))
+        hx += 1i32
+    }
+    let sh_safe: DetectSummary = detect_grid_zero_alloc(house, mut sc, bpos(1i32, 1i32, 1i32), 128u32, 128u32, 7u32, params, full_opts(true, .Decay))
+    assert !sh_safe.has_leaves
+    assert !sh_safe.is_proper
+
+    // With `treesMustHaveLeaves = false`, the house IS considered choppable.
+    let sh_no_req: DetectSummary = detect_grid_zero_alloc(house, mut sc, bpos(1i32, 1i32, 1i32), 128u32, 128u32, 7u32, params, full_opts(false, .Decay))
+    assert sh_no_req.is_proper && sh_no_req.log_count == 20u64
+
+    // With `ignorePersistentLeaves = false`, persistent leaves count.
+    grid_set(mut house, bpos(1i32, 1i32, 2i32), mk_leaf(3u32, 1u8, true, false))
+    let sh_inc: DetectSummary = detect_grid_zero_alloc(house, mut sc, bpos(1i32, 1i32, 1i32), 128u32, 128u32, 7u32, params, full_opts(true, .Decay))
+    assert sh_inc.is_proper && sh_inc.has_leaves
+}
+
+test "detect_10000_block_forest_strict_cap" {
+    // 20 x 25 x 20 = 10,000 connected logs + 20 x 5 x 20 = 2,000 connected leaves on top.
+    let g: GridWorld = grid_new(0i32, 0i32, 0i32, 20i32, 30i32, 20i32)
+    let y: i32 = 0i32
+    while y < 30i32 {
+        let z: i32 = 0i32
+        while z < 20i32 {
+            let x: i32 = 0i32
+            while x < 20i32 {
+                if y < 25i32 {
+                    grid_set(mut g, bpos(x, y, z), mk_log(1u32))
+                } else {
+                    let d: u8 = (y - 24i32).to_u8()
+                    grid_set(mut g, bpos(x, y, z), mk_leaf(2u32, d, false, true))
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    let sc: DetectScratch = DetectScratch.new(1024u32, 1024u32)
+    let params: ChopCountParams = ChopCountParams.defaults()
+    let sum: DetectSummary = detect_grid_zero_alloc(g, mut sc, bpos(10i32, 0i32, 10i32), 1024u32, 1024u32, 7u32, params, full_opts(true, .Decay))
+    assert sum.log_count == 1024u64
+    assert sum.hit_log_cap
+    assert sum.leaf_count <= 1024u64
+    assert sum.probes <= sc.max_probes
+
+    // Quick proper-only check on the same 10,000-log forest shoots straight up and finishes in tiny probes!
+    let qopts: DetectOptions = DetectOptions {
+        must_have_leaves: true
+        fell_leaves_strategy: .Decay
+        quick_proper_only: true
+        collect_leaves: false
+        incoming_chops_for_early_stop: 0i32
+    }
+    let qsum: DetectSummary = detect_grid_zero_alloc(g, mut sc, bpos(10i32, 0i32, 10i32), 1024u32, 1024u32, 7u32, params, qopts)
+    assert qsum.is_proper
+    assert qsum.stopped_early
+    assert qsum.probes < 1000u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Seeded conservation fuzz (zero dupes, zero voided logs across reloads)
+// ---------------------------------------------------------------------------
+
+test "conservation_fuzz_chop_reload_break_fell" {
+    let rng: u64 = 0xC0DE_5EED_2026_1225u64
+    let sc: DetectScratch = DetectScratch.new(64u32, 64u32)
+    let trial: u32 = 0u32
+    while trial < 120u32 {
+        let is_creative: bool = (trial % 5u32) == 0u32
+        let drop_chopped: bool = (trial % 3u32) != 0u32
+        let drop_first: bool = (trial % 2u32) == 0u32
+        let credit: FellCreditStrategy = match trial % 3u32 {
+            0u32 => .None,
+            1u32 => .PlayerNotTool,
+            _ => .PlayerAndTool,
+        }
+        let height: i32 = 2i32 + rng_next_bound(mut rng, 10u32).to_i32() // 2..=11 logs
+        let g: GridWorld = grid_new(-1i32, 0i32, -1i32, 3i32, 14i32, 3i32)
+        let y: i32 = 1i32
+        while y <= height {
+            grid_set(mut g, bpos(0i32, y, 0i32), mk_log(1u32))
+            y += 1i32
+        }
+        grid_set(mut g, bpos(0i32, height + 1i32, 0i32), mk_leaf(2u32, 1u8, false, true))
+
+        let store: TreeChopStore = TreeChopStore.new()
+        let dropped_y: [u32; 16] = [0u32; 16]
+        let params: ChopCountParams = ChopCountParams.defaults()
+        let cache: ChopCountCache = ChopCountCache.new(params)
+        let felled: bool = false
+        let steps: u32 = 0u32
+        let origin: BlockPos3 = bpos(0i32, 1i32, 0i32)
+
+        while !felled && steps < 40u32 {
+            steps += 1u32
+            // Randomly round-trip through `TCSV` v1 save/reload mid-chop!
+            if rng_next_bound(mut rng, 3u32) == 0u32 {
+                let blob: Vec<u8> = encode_world_save(store)
+                let .Some(reloaded) = decode_world_save(blob.view_of()) else {
+                    assert false
+                    return
+                }
+                store = move reloaded
+            }
+            let sum: DetectSummary = detect_grid_zero_alloc(g, mut sc, origin, 64u32, 64u32, 7u32, params, full_opts(true, .Decay))
+            assert sum.is_proper
+            let add: i32 = 1i32 + rng_next_bound(mut rng, 2u32).to_i32()
+            if enough_chops_to_fell(mut cache, sum.base_chops + add, sum.mass) {
+                let li: u64 = 0u64
+                while li < sc.logs_len {
+                    let lp: BlockPos3 = sc.logs[li]
+                    let lk: PosKey = pos_key(0i32, lp)
+                    let rec_opt: Option<ChoppedLogRecord> = store_remove_log(mut store, lk)
+                    let was_cl: bool = rec_opt.is_some()
+                    let already: bool = match rec_opt { .Some(r) => r.loot_dropped, .None => false }
+                    let op: PendingFellOp = make_log_fell_op(
+                        lk, 1u32, 1u32, false, 0u32, was_cl, already,
+                        is_creative, drop_chopped, credit, 7u32,
+                    )
+                    if op.drop_loot {
+                        dropped_y[lp.y.to_u64()] += 1u32
+                    }
+                    if !is_creative {
+                        match credit {
+                            .None => assert op.credit_player_id == 0u32 && !op.credit_tool,
+                            .PlayerNotTool => assert op.credit_player_id == 7u32 && !op.credit_tool,
+                            .PlayerAndTool => assert op.credit_player_id == 7u32 && op.credit_tool,
+                        }
+                    }
+                    grid_set(mut g, lp, block_sample_air())
+                    li += 1u64
+                }
+                felled = true
+            } else {
+                let cn: u64 = plan_chops_grid_zero_alloc(g, mut sc, origin, add, rng_next_u64(mut rng))
+                assert cn > 0u64
+                let ci: u64 = 0u64
+                while ci < cn {
+                    let ce: ChopEntry = sc.chops_out[ci]
+                    let ck: PosKey = pos_key(0i32, ce.pos)
+                    let ex: Option<ChoppedLogRecord> = store_get_log_cloned(store, ck)
+                    let rs: RecordChopStep = compute_record_chop_step(
+                        ck, ex, "minecraft:oak_log[axis=y]", SHAPE_PILLAR_Y, false,
+                        8u8, 7u8, 1.0f64, ce.num_chops, is_creative, drop_chopped, drop_first,
+                    )
+                    match rs {
+                        .Created { record, added: _, drop_first_chop_loot } => {
+                            if drop_first_chop_loot {
+                                dropped_y[ce.pos.y.to_u64()] += 1u32
+                            }
+                            grid_set(mut g, ce.pos, mk_chopped(9u32, record.chops, BC_CHOPPABLE))
+                            assert store_upsert_log(mut store, move record)
+                        },
+                        .Updated { record, added: _ } => {
+                            grid_set(mut g, ce.pos, mk_chopped(9u32, record.chops, BC_CHOPPABLE))
+                            assert store_upsert_log(mut store, move record)
+                        },
+                        .NoChange => {},
+                    }
+                    ci += 1u64
+                }
+            }
+        }
+        assert felled
+        assert store.logs.len() == 0u64
+
+        // Strict per-block conservation check!
+        let total_drops: u32 = 0u32
+        let cy: i32 = 1i32
+        while cy <= height {
+            let d: u32 = dropped_y[cy.to_u64()]
+            // Never duped under ANY configuration!
+            assert d <= 1u32
+            if is_creative {
+                assert d == 0u32
+            } else if drop_chopped {
+                // Exact 1-for-1 conservation (even with `dropLootOnFirstChop` + reloads!).
+                assert d == 1u32
+            }
+            total_drops += d
+            cy += 1u32.to_i32()
+        }
+        if !is_creative && drop_chopped {
+            assert total_drops == height.to_u32()
+        }
+        trial += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Save/load & network codecs (round-trip + corruption rejection)
+// ---------------------------------------------------------------------------
+
+test "codecs_save_and_net_roundtrip_and_fail_closed" {
+    let st: TreeChopStore = TreeChopStore.new()
+    let rec: ChoppedLogRecord = ChoppedLogRecord {
+        pos: PosKey { dim: -1i32, x: -120i32, y: 64i32, z: 305i32 }
+        original_state_name: "minecraft:crimson_stem[axis=y]"
+        chops: 4u8
+        shape: SHAPE_CORNER_NW
+        unchopped_radius: 8u8
+        max_num_chops: 7u8
+        support_factor: 1.5f64
+        loot_dropped: true
+        waterlogged: true
+    }
+    assert store_upsert_log(mut st, clone_chopped_record(rec))
+    let u: Uuid128 = Uuid128 { hi: 0x1122_3344_5566_7788u64, lo: 0x99AA_BBCC_DDEE_FF00u64 }
+    let .Some(pi) = store_ensure_player(mut st, u, ChopSettings.defaults()) else { assert false; return }
+    st.players[pi].data = SyncedChopData {
+        settings: ChopSettings {
+            chopping_enabled: false
+            sneak_behavior: .None
+            trees_must_have_leaves: false
+            chop_in_creative_mode: true
+        }
+        is_synced: true
+    }
+
+    let raw: Vec<u8> = encode_world_save(st)
+    let .Some(dec) = decode_world_save(raw.view_of()) else { assert false; return }
+    assert dec.logs.len() == 1u64
+    let .Some(drec) = store_get_log_cloned(dec, rec.pos) else { assert false; return }
+    assert drec == rec
+    assert dec.players.len() == 1u64 && dec.players[0u64] == st.players[0u64]
+
+    // Every prefix truncation fails closed.
+    let k: u64 = 0u64
+    while k < raw.len() {
+        assert decode_world_save(raw.view_of()[0u64..k]).is_none()
+        k += 1u64
+    }
+    // Single-bit flip anywhere fails CRC-32.
+    let bi: u64 = 0u64
+    while bi < raw.len() {
+        let bad: Vec<u8> = raw.slice(0u64, raw.len())
+        bad[bi] = bad[bi] ^ 1u8
+        assert decode_world_save(bad.view_of()).is_none()
+        bi += 1u64
+    }
+    // Trailing garbage byte fails closed.
+    let extra: Vec<u8> = raw.slice(0u64, raw.len())
+    extra.push(0u8)
+    assert decode_world_save(extra.view_of()).is_none()
+
+    // Invalid record rejected even with recomputed CRC (e.g. shape = 56, NaN support, self-ref).
+    let bad_shape: Vec<u8> = raw.slice(0u64, raw.len())
+    bad_shape[SAVE_HEADER_BYTES + 17u64] = 56u8
+    let bend: u64 = bad_shape.len() - 4u64
+    let ncrc: u32 = crc32_ieee(bad_shape.view_of()[0u64..bend])
+    wire.put_u32_le(mut bad_shape.view_of_mut(), bend, ncrc)
+    assert decode_world_save(bad_shape.view_of()).is_none()
+
+    let self_ref: ChoppedLogRecord = ChoppedLogRecord {
+        original_state_name: "treechop:chopped_log[chops=1,shape=pillar,waterlogged=false]"
+        ..clone_chopped_record(rec)
+    }
+    assert !chopped_record_is_valid(self_ref)
+
+    // C2S RequestSettingsPacket
+    let rbuf: [u8; 12] = [0u8; 12]
+    let all: [Setting; 4] = ChopSettings.defaults().all()
+    let rn: u64 = encode_request_settings(.FirstTimeSync, all, mut rbuf)
+    assert rn == 12u64
+    let .Some(rp) = decode_request_settings(rbuf[0u64..rn]) else { assert false; return }
+    assert rp.event == .FirstTimeSync && rp.count == 4u8
+    // Duplicate field rejected.
+    let dup: [u8; 8] = [1u8, 1u8, 1u8, 2u8, 0u8, 1u8, 0u8, 0u8]
+    assert decode_request_settings(dup).is_none()
+    // Bad event / bad value / bad field / trailing byte rejected.
+    let bad_ev: [u8; 6] = [1u8, 1u8, 2u8, 1u8, 0u8, 1u8]
+    let bad_val: [u8; 6] = [1u8, 1u8, 1u8, 1u8, 0u8, 2u8]
+    let bad_fld: [u8; 6] = [1u8, 1u8, 1u8, 1u8, 4u8, 0u8]
+    let bad_len: [u8; 7] = [1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8]
+    assert decode_request_settings(bad_ev).is_none()
+    assert decode_request_settings(bad_val).is_none()
+    assert decode_request_settings(bad_fld).is_none()
+    assert decode_request_settings(bad_len).is_none()
+
+    // S2C Permissions, Confirm, UpdateChops
+    let perms: Permissions = Permissions { mask: 0xA5u8 }
+    let pp: [u8; 4] = encode_permissions(perms)
+    assert decode_permissions(pp) == .Some(perms)
+    let bad_pp: [u8; 4] = [1u8, 3u8, 0xFFu8, 1u8]
+    assert decode_permissions(bad_pp).is_none()
+
+    let up_bytes: Vec<u8> = encode_update_chops_upsert(rec)
+    assert decode_update_chops(up_bytes.view_of()) == .Some(.Upsert { record: clone_chopped_record(rec) })
+    let rm_bytes: [u8; 19] = encode_update_chops_remove(rec.pos)
+    assert decode_update_chops(rm_bytes) == .Some(.Remove { pos: rec.pos })
+}
+
+// ---------------------------------------------------------------------------
+// 7. Commands, placement shape, waterlogging, effects, and zero-alloc budget
+// ---------------------------------------------------------------------------
+
+test "commands_placement_effects_and_zero_alloc_hot_paths" {
+    assert parse_treechop_command("/gamemode survival") == .NotOurs
+    assert parse_treechop_command("treechop") == .Invalid
+    assert parse_treechop_command("/treechop chop 1 2 3 -1") == .Invalid
+    assert parse_treechop_command("/treechop chop 1 2 3") == .Invalid
+    assert parse_treechop_command("/treechop fell 1 2 3 4") == .Invalid
+    let c1: TreeChopCommand = parse_treechop_command("/treechop chop ~1 64 ~-2 3")
+    match c1 {
+        .Chop { x, y, z, count } => {
+            assert count == 3i32
+            assert resolve_command_pos(x, y, z, .None).is_none()
+            assert resolve_command_pos(x, y, z, .Some(bpos(10i32, 70i32, 10i32))) == .Some(bpos(11i32, 64i32, 8i32))
+        },
+        _ => assert false,
+    }
+    assert parse_treechop_command("treechop fell -5 63 9") is .Fell { .. }
+
+    // Placement shape & waterlogging (2+ water sources, NOT lava).
+    let air: BlockClass = block_class_air()
+    let dirt: BlockClass = block_class_other(99u64)
+    let log: BlockClass = mk_cls(BC_CHOPPABLE, 0u8, 0u8)
+    let water: BlockClass = mk_cls(BC_WATER_SOURCE, 0u8, 0u8)
+    assert compute_placement_shape(dirt, log, air, air, air, air) == SHAPE_PILLAR_Y
+    assert compute_placement_shape(dirt, log, air, log, air, log) == SHAPE_CORNER_NW
+    assert !should_place_waterlogged(water, air, air, air, air)
+    assert should_place_waterlogged(water, water, air, air, air)
+    assert should_place_waterlogged(air, air, air, water, water)
+
+    // EffectCollector keeps lowest-Y 4 logs sampled every 3rd.
+    let ec: EffectCollector = EffectCollector.new(MAX_LOG_BREAK_EFFECTS, LOG_BREAK_EFFECT_PERIOD)
+    let i: i32 = 0i32
+    while i < 18i32 {
+        ec.offer(bpos(0i32, 100i32 - i, 0i32), 1u32)
+        i += 1i32
+    }
+    assert ec.len == 4u64
+    // Sampled indices: 0(100), 3(97), 6(94), 9(91), 12(88), 15(85) -> lowest 4: 85, 88, 91, 94.
+    assert ec.items[0u64].pos.y == 85i32
+    assert ec.items[1u64].pos.y == 88i32
+    assert ec.items[2u64].pos.y == 91i32
+    assert ec.items[3u64].pos.y == 94i32
+
+    // Dual-resolution layout sanity: 1280x720@2 (640x360) and 3440x1440@3 (1147x480).
+    let l_hd: SettingsLayout = compute_settings_layout(640.0f32, 360.0f32, 4u8)
+    assert l_hd.panel.x >= 0.0f32 && l_hd.panel.x + l_hd.panel.w <= 640.0f32
+    assert l_hd.panel.y >= 0.0f32 && l_hd.panel.y + l_hd.panel.h <= 360.0f32
+    assert l_hd.done.y + l_hd.done.h <= l_hd.panel.y + l_hd.panel.h
+    let l_uw: SettingsLayout = compute_settings_layout(1147.0f32, 480.0f32, 3u8)
+    assert l_uw.panel.x > 400.0f32 && l_uw.panel.x + l_uw.panel.w <= 1147.0f32
+    let ind: marrow.Rect = compute_indicator_rect(640.0f32, 360.0f32, 16i32, 0i32, false)
+    assert ind.x == 326.0f32 && ind.y == 170.0f32 && ind.w == 20.0f32 && ind.h == 20.0f32
+    let ind_l: marrow.Rect = compute_indicator_rect(640.0f32, 360.0f32, 16i32, 0i32, true)
+    assert ind_l.x == 294.0f32 && ind_l.y == 170.0f32 && ind_l.w == 20.0f32 && ind_l.h == 20.0f32
+
+    // Explicit zero-allocation budget probe over pre-warmed hot functions.
+    let cache: ChopCountCache = ChopCountCache.new(ChopCountParams.defaults())
+    let ok: bool = hot_path_zero_alloc_probe(mut cache)
+    assert ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_probe(mut cache: ChopCountCache) -> bool {
+    let sh: u8 = shape_for_open_sides(DIR_NORTH | DIR_WEST)
+    let pb: PixelBox = shape_bounding_box(sh, 5u8)
+    let sk: u16 = shape_state_key(3u8, sh)
+    let c: i32 = cache.get(20i32)
+    let wants: bool = player_wants_to_chop(true, false, true, ChopSettings.defaults())
+    let d: SyncedChopData = SyncedChopData { settings: ChopSettings.defaults(), is_synced: false }
+    let req: [Setting; 1] = [setting_bool(.Chopping, false)]
+    let batch: ConfirmBatch = process_settings_request(mut d, Permissions.all(), .Request, req)
+    let cbuf: [u8; 16] = [0u8; 16]
+    let cn: u64 = encode_confirm_settings(batch, mut cbuf)
+    let dec_ok: bool = decode_confirm_settings(cbuf[0u64..cn]).is_some()
+    let lay: SettingsLayout = compute_settings_layout(640.0f32, 360.0f32, 4u8)
+    sh == SHAPE_CORNER_NW && pb.min_x == 6u8 && sk <= 446u16 && c == 12i32 && !wants && dec_ok && lay.panel.w > 0.0f32
+}

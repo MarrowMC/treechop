@@ -1,0 +1,387 @@
+namespace treechop
+
+// Canonical identifiers, constants, neighbor offset tables, coordinate keys,
+// and deterministic PRNG for the unofficial Marrow port of HT's TreeChop.
+
+/// Mod identifier and Minecraft resource namespace.
+pub const MOD_ID: str = "treechop"
+/// Display name matching upstream `TreeChop.MOD_NAME`.
+pub const MOD_NAME: str = "HT's TreeChop"
+/// Block path for `treechop:chopped_log`.
+pub const BLOCK_CHOPPED_LOG_PATH: str = "chopped_log"
+/// Full registry ID for `treechop:chopped_log`.
+pub const BLOCK_CHOPPED_LOG_ID: str = "treechop:chopped_log"
+/// Default fallback original state matching upstream `Blocks.OAK_LOG.defaultBlockState()`.
+pub const DEFAULT_ORIGINAL_STATE: str = "minecraft:oak_log[axis=y]"
+/// Default fallback stripped state matching upstream `Blocks.STRIPPED_OAK_LOG.defaultBlockState()`.
+pub const DEFAULT_STRIPPED_STATE: str = "minecraft:stripped_oak_log[axis=y]"
+/// Sound event path for `treechop:chop_wood`.
+pub const SOUND_CHOP_WOOD_PATH: str = "chop_wood"
+/// Full sound event ID for `treechop:chop_wood`.
+pub const SOUND_CHOP_WOOD_ID: str = "treechop:chop_wood"
+/// Subtitle translation key for `treechop:chop_wood`.
+pub const SOUND_CHOP_WOOD_SUBTITLE: str = "treechop.subtitles.block_chopped"
+/// Upstream `ChopUtil.thwack` playback volume.
+pub const THWACK_VOLUME: f32 = 0.3f32
+/// Upstream `ChopUtil.thwack` playback pitch.
+pub const THWACK_PITCH: f32 = 1.0f32
+
+/// GUI sprite ID for the 20x20 crosshair chopping indicator.
+pub const SPRITE_CHOP_INDICATOR: str = "treechop:widget/chop_indicator"
+/// Alternate full-path sprite alias for the 20x20 crosshair chopping indicator.
+pub const SPRITE_CHOP_INDICATOR_PATH: str = "treechop:textures/gui/sprites/widget/chop_indicator.png"
+
+/// Keybind category key normalized by `mc264` to `treechop:keys` (`key.category.treechop.keys`).
+pub const KEYBIND_CATEGORY: str = "key.category.treechop.keys"
+/// Keybind path for toggling chopping (default unbound).
+pub const KEYBIND_TOGGLE_CHOPPING: str = "toggle_chopping"
+/// Keybind path for cycling sneak behavior (default unbound).
+pub const KEYBIND_CYCLE_SNEAK: str = "cycle_sneak_behavior"
+/// Keybind path for opening or closing the settings screen (default `N`).
+pub const KEYBIND_OPEN_SETTINGS: str = "open_settings_overlay"
+/// Default GLFW keycode for `open_settings_overlay` (`GLFW_KEY_N = 78`).
+pub const DEFAULT_KEY_OPEN_SETTINGS: u16 = 78u16
+
+/// Non-zero local `MarrowScreen` ID for `ClientSettingsScreen` (`"TC"` = `0x5443`).
+pub const SETTINGS_SCREEN_ID: u16 = 0x5443u16
+
+/// C2S channel matching upstream `ClientRequestSettingsPacket.ID`.
+pub const NET_CH_REQUEST_SETTINGS: str = "treechop:client_request_settings"
+/// S2C channel matching upstream `ServerConfirmSettingsPacket.ID`.
+pub const NET_CH_CONFIRM_SETTINGS: str = "treechop:server_confirm_settings"
+/// S2C channel matching upstream `ServerPermissionsPacket.ID`.
+pub const NET_CH_PERMISSIONS: str = "treechop:server_permissions"
+/// S2C channel matching upstream `ServerUpdateChopsPacket.ID`.
+pub const NET_CH_UPDATE_CHOPS: str = "treechop:server_update_chops"
+
+/// Per-world save blob key for chopped logs and per-player synced settings.
+pub const SAVE_KEY_WORLD: u64 = 0x5452_4545_4348_4F50u64
+/// Maximum accepted world save blob size in bytes (8 MiB).
+pub const SAVE_WORLD_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Upstream `ChoppedLogBlock.DEFAULT_MAX_NUM_CHOPS`.
+pub const DEFAULT_MAX_NUM_CHOPS: u8 = 7u8
+/// Upstream `ChoppedLogBlock.DEFAULT_UNCHOPPED_RADIUS`.
+pub const DEFAULT_UNCHOPPED_RADIUS: u8 = 8u8
+/// Default support factor for a standard log block (`IFellableBlock.getSupportFactor`).
+pub const DEFAULT_LOG_SUPPORT_FACTOR: f64 = 1.0f64
+/// Maximum chops applied during the felling pass (upstream `ChopUtil.java` cap of 10).
+pub const MAX_FELL_PASS_CHOPS: i32 = 10i32
+/// Chop count passed by `/treechop fell <pos>` (matches upstream `ServerCommands.fell`).
+pub const COMMAND_FELL_CHOPS: i32 = 10000i32
+/// Maximum `maxTreeBlocks` and `maxLeavesBlocks` config bound (matches upstream `8096`).
+pub const MAX_CONFIG_BLOCKS: u32 = 8096u32
+/// Maximum `maxBreakLeavesDistance` config bound (matches upstream `16`).
+pub const MAX_CONFIG_LEAVES_DIST: u32 = 16u32
+/// Bounded number of felled block mutations emitted per server tick (prevents 64 KiB `CmdRing` overflow).
+pub const FELL_OPS_PER_TICK: u64 = 256u64
+/// Maximum queued pending fell operations across all active fellings.
+pub const MAX_PENDING_FELL_OPS: u64 = 32768u64
+/// Maximum persisted chopped log records in one world save.
+pub const MAX_CHOPPED_LOG_RECORDS: u64 = 65536u64
+/// Maximum persisted per-player settings records in one world save.
+pub const MAX_PLAYER_RECORDS: u64 = 4096u64
+/// Maximum `original_state_name` UTF-8 length in bytes.
+pub const MAX_STATE_NAME_BYTES: u64 = 256u64
+/// Maximum C2S packets accepted per player per rate-limit window.
+pub const NET_RATE_LIMIT_MAX: u16 = 16u16
+/// C2S rate-limit window length in server ticks (1 second).
+pub const NET_RATE_LIMIT_WINDOW_TICKS: u64 = 20u64
+/// Maximum tracked C2S rate-limit buckets.
+pub const NET_RATE_LIMIT_MAX_BUCKETS: u64 = 512u64
+/// Maximum packets drained per `on_net_c2s` / `on_net_s2c` hook call.
+pub const NET_RECV_PER_HOOK: u64 = 32u64
+/// Sentinel tick value matching upstream `TickUtil.NEVER`.
+pub const TICK_NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// `EventContext.flags` bit 0: acting player is sneaking.
+pub const EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+/// `EventContext.flags` bit 1: offhand interaction.
+pub const EV_FLAG_OFFHAND: u32 = 1u32 << 1u32
+/// `EventContext.flags` bit 2: acting player is in Creative mode.
+pub const EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
+/// `EventContext.flags` bit 3: committed passive removal (`/setblock`, explosion, fire).
+pub const EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
+
+/// Direction bitmask for `DOWN` (matches upstream `DirectionBitMasks.DOWN`).
+pub const DIR_DOWN: u8 = 1u8
+/// Direction bitmask for `UP` (matches upstream `DirectionBitMasks.UP`).
+pub const DIR_UP: u8 = 2u8
+/// Direction bitmask for `NORTH` (matches upstream `DirectionBitMasks.NORTH`).
+pub const DIR_NORTH: u8 = 4u8
+/// Direction bitmask for `SOUTH` (matches upstream `DirectionBitMasks.SOUTH`).
+pub const DIR_SOUTH: u8 = 8u8
+/// Direction bitmask for `WEST` (matches upstream `DirectionBitMasks.WEST`).
+pub const DIR_WEST: u8 = 16u8
+/// Direction bitmask for `EAST` (matches upstream `DirectionBitMasks.EAST`).
+pub const DIR_EAST: u8 = 32u8
+/// All 6 direction bits combined (`63`).
+pub const DIR_ALL: u8 = 63u8
+
+/// Block-space 3D integer coordinate (dimension-relative).
+@derive(Copy, Eq, Hash)
+pub struct BlockPos3 {
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Dimension-qualified block coordinate key.
+@derive(Copy, Eq, Hash)
+pub struct PosKey {
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom hash).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// 128-bit player UUID key.
+@derive(Copy, Eq, Hash)
+pub struct Uuid128 {
+    /// Most-significant 64 bits.
+    pub hi: u64
+    /// Least-significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns the nil (all-zero) UUID.
+@budget(max_heap_allocs: 0)
+pub fn uuid_nil() -> Uuid128 {
+    Uuid128 { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when `u` is the nil UUID.
+@budget(max_heap_allocs: 0)
+pub fn uuid_is_nil(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Constructs a `BlockPos3`.
+@budget(max_heap_allocs: 0)
+pub fn bpos(x: i32, y: i32, z: i32) -> BlockPos3 {
+    BlockPos3 { x, y, z }
+}
+
+/// Constructs a `PosKey` from `dim` and a `BlockPos3`.
+@budget(max_heap_allocs: 0)
+pub fn pos_key(dim: i32, p: BlockPos3) -> PosKey {
+    PosKey { dim, x: p.x, y: p.y, z: p.z }
+}
+
+/// Offsets `p` by `(dx, dy, dz)` using saturating arithmetic so extreme coords never trap.
+@budget(max_heap_allocs: 0)
+pub fn bpos_offset(p: BlockPos3, dx: i32, dy: i32, dz: i32) -> BlockPos3 {
+    BlockPos3 {
+        x: prim.sat_add_i32(p.x, dx)
+        y: prim.sat_add_i32(p.y, dy)
+        z: prim.sat_add_i32(p.z, dz)
+    }
+}
+
+/// Computes the Manhattan distance between `a` and `b` without overflowing `i32`.
+@budget(max_heap_allocs: 0)
+pub fn manhattan_dist(a: BlockPos3, b: BlockPos3) -> i32 {
+    let dx: i64 = a.x.to_i64() - b.x.to_i64()
+    let dy: i64 = a.y.to_i64() - b.y.to_i64()
+    let dz: i64 = a.z.to_i64() - b.z.to_i64()
+    let ax: i64 = if dx < 0i64 { -dx } else { dx }
+    let ay: i64 = if dy < 0i64 { -dy } else { dy }
+    let az: i64 = if dz < 0i64 { -dz } else { dz }
+    let sum: i64 = ax + ay + az
+    if sum > 0x03FF_FFFFi64 { 0x03FF_FFFFi32 } else { sum.to_i32() }
+}
+
+/// Computes the horizontal Manhattan distance between `a` and `b`.
+@budget(max_heap_allocs: 0)
+pub fn horizontal_manhattan_dist(a: BlockPos3, b: BlockPos3) -> i32 {
+    let dx: i64 = a.x.to_i64() - b.x.to_i64()
+    let dz: i64 = a.z.to_i64() - b.z.to_i64()
+    let ax: i64 = if dx < 0i64 { -dx } else { dx }
+    let az: i64 = if dz < 0i64 { -dz } else { dz }
+    let sum: i64 = ax + az
+    if sum > 0x03FF_FFFFi64 { 0x03FF_FFFFi32 } else { sum.to_i32() }
+}
+
+/// Returns a deterministic 64-bit hash of a `BlockPos3` for open-addressed scratch sets.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn bpos_hash(p: BlockPos3) -> u64 {
+    let hx: u64 = (p.x.to_i64() & 0xFFFF_FFFFi64).to_u64()
+    let hy: u64 = (p.y.to_i64() & 0xFFFF_FFFFi64).to_u64()
+    let hz: u64 = (p.z.to_i64() & 0xFFFF_FFFFi64).to_u64()
+    let h: u64 = hx * 0x9E37_79B1_85EB_CA87u64
+        ^ hy * 0xC2B2_AE3D_27D4_EB4Fu64
+        ^ hz * 0x1656_67B1_9E37_79F9u64
+    let m1: u64 = (h ^ (h >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let m2: u64 = (m1 ^ (m1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    m2 ^ (m2 >> 31u64)
+}
+
+/// Advances a SplitMix64 PRNG state and returns the next pseudo-random `u64`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn rng_next_u64(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Returns a pseudo-random integer in `0..bound` (`0` when `bound == 0`).
+@budget(max_heap_allocs: 0)
+pub fn rng_next_bound(mut state: u64, bound: u32) -> u32 {
+    if bound <= 1u32 {
+        return 0u32
+    }
+    let v: u64 = rng_next_u64(mut state)
+    (v % bound.to_u64()).to_u32()
+}
+
+/// Exact 6 cardinal neighbor offsets matching upstream `BlockNeighbors.ADJACENTS`.
+@budget(max_heap_allocs: 0)
+pub fn neighbors_adjacents() -> [BlockPos3; 6] {
+    [
+        bpos(-1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, -1i32),
+        bpos(1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, 1i32),
+        bpos(0i32, 1i32, 0i32),
+        bpos(0i32, -1i32, 0i32),
+    ]
+}
+
+/// Exact 14 neighbor offsets matching upstream `BlockNeighbors.ADJACENTS_AND_BELOW` (for huge mushrooms).
+@budget(max_heap_allocs: 0)
+pub fn neighbors_adjacents_and_below() -> [BlockPos3; 14] {
+    [
+        bpos(-1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, -1i32),
+        bpos(1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, 1i32),
+        bpos(0i32, 1i32, 0i32),
+        bpos(0i32, -1i32, 0i32),
+        bpos(-1i32, -1i32, 0i32),
+        bpos(0i32, -1i32, -1i32),
+        bpos(1i32, -1i32, 0i32),
+        bpos(0i32, -1i32, 1i32),
+        bpos(-1i32, -1i32, -1i32),
+        bpos(-1i32, -1i32, 1i32),
+        bpos(1i32, -1i32, -1i32),
+        bpos(1i32, -1i32, 1i32),
+    ]
+}
+
+/// Exact 17 neighbor offsets matching upstream `BlockNeighbors.HORIZONTAL_AND_ABOVE` (default log scanner).
+@budget(max_heap_allocs: 0)
+pub fn neighbors_horizontal_and_above() -> [BlockPos3; 17] {
+    [
+        bpos(-1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, -1i32),
+        bpos(1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, 1i32),
+        bpos(-1i32, 0i32, -1i32),
+        bpos(-1i32, 0i32, 1i32),
+        bpos(1i32, 0i32, -1i32),
+        bpos(1i32, 0i32, 1i32),
+        bpos(0i32, 1i32, 0i32),
+        bpos(-1i32, 1i32, 0i32),
+        bpos(0i32, 1i32, -1i32),
+        bpos(1i32, 1i32, 0i32),
+        bpos(0i32, 1i32, 1i32),
+        bpos(-1i32, 1i32, -1i32),
+        bpos(-1i32, 1i32, 1i32),
+        bpos(1i32, 1i32, -1i32),
+        bpos(1i32, 1i32, 1i32),
+    ]
+}
+
+/// Exact 26 neighbor offsets matching upstream `BlockNeighbors.ADJACENTS_AND_DIAGONALS`.
+@budget(max_heap_allocs: 0)
+pub fn neighbors_all_26() -> [BlockPos3; 26] {
+    [
+        bpos(0i32, 1i32, 0i32),
+        bpos(-1i32, 1i32, 0i32),
+        bpos(0i32, 1i32, -1i32),
+        bpos(1i32, 1i32, 0i32),
+        bpos(0i32, 1i32, 1i32),
+        bpos(-1i32, 1i32, -1i32),
+        bpos(-1i32, 1i32, 1i32),
+        bpos(1i32, 1i32, -1i32),
+        bpos(1i32, 1i32, 1i32),
+        bpos(-1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, -1i32),
+        bpos(1i32, 0i32, 0i32),
+        bpos(0i32, 0i32, 1i32),
+        bpos(-1i32, 0i32, -1i32),
+        bpos(-1i32, 0i32, 1i32),
+        bpos(1i32, 0i32, -1i32),
+        bpos(1i32, 0i32, 1i32),
+        bpos(0i32, -1i32, 0i32),
+        bpos(-1i32, -1i32, 0i32),
+        bpos(0i32, -1i32, -1i32),
+        bpos(1i32, -1i32, 0i32),
+        bpos(0i32, -1i32, 1i32),
+        bpos(-1i32, -1i32, -1i32),
+        bpos(-1i32, -1i32, 1i32),
+        bpos(1i32, -1i32, -1i32),
+        bpos(1i32, -1i32, 1i32),
+    ]
+}
+
+/// Precomputed `xxh64` (seed `0`) hashes used on hot hooks.
+@derive(Copy, Eq)
+pub struct CachedHashes {
+    /// `xxh64("treechop:chopped_log", 0)`.
+    pub block_chopped_log: u64
+    /// `xxh64("treechop:chop_wood", 0)`.
+    pub sound_chop_wood: u64
+    /// `xxh64("treechop:widget/chop_indicator", 0)`.
+    pub sprite_chop_indicator: u64
+    /// `xxh64("treechop:textures/gui/sprites/widget/chop_indicator.png", 0)`.
+    pub sprite_chop_indicator_path: u64
+    /// `xxh64("treechop:client_request_settings", 0)`.
+    pub ch_request_settings: u64
+    /// `xxh64("treechop:server_confirm_settings", 0)`.
+    pub ch_confirm_settings: u64
+    /// `xxh64("treechop:server_permissions", 0)`.
+    pub ch_permissions: u64
+    /// `xxh64("treechop:server_update_chops", 0)`.
+    pub ch_update_chops: u64
+    /// `xxh64("minecraft:item", 0)` for `Data.registry_ids`.
+    pub reg_item: u64
+    /// `xxh64("minecraft:air", 0)`.
+    pub item_air: u64
+    /// `xxh64("minecraft:axes", 0)`.
+    pub tag_axes: u64
+    /// `xxh64("minecraft:logs", 0)`.
+    pub tag_logs: u64
+    /// `xxh64("minecraft:leaves", 0)`.
+    pub tag_leaves: u64
+}
+
+/// Computes all `CachedHashes` once at state initialization.
+pub fn cached_hashes_new() -> CachedHashes {
+    CachedHashes {
+        block_chopped_log: marrow.channel_hash(BLOCK_CHOPPED_LOG_ID)
+        sound_chop_wood: marrow.channel_hash(SOUND_CHOP_WOOD_ID)
+        sprite_chop_indicator: marrow.channel_hash(SPRITE_CHOP_INDICATOR)
+        sprite_chop_indicator_path: marrow.channel_hash(SPRITE_CHOP_INDICATOR_PATH)
+        ch_request_settings: marrow.channel_hash(NET_CH_REQUEST_SETTINGS)
+        ch_confirm_settings: marrow.channel_hash(NET_CH_CONFIRM_SETTINGS)
+        ch_permissions: marrow.channel_hash(NET_CH_PERMISSIONS)
+        ch_update_chops: marrow.channel_hash(NET_CH_UPDATE_CHOPS)
+        reg_item: marrow.channel_hash("minecraft:item")
+        item_air: marrow.channel_hash("minecraft:air")
+        tag_axes: marrow.channel_hash("minecraft:axes")
+        tag_logs: marrow.channel_hash("minecraft:logs")
+        tag_leaves: marrow.channel_hash("minecraft:leaves")
+    }
+}

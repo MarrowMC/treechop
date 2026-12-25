@@ -1,0 +1,451 @@
+namespace treechop
+
+// Pure chop/fell planning, placement-shape & waterlogging rules, break-effect
+// selection, conservation-safe `ChoppedLogRecord` transitions, and probe
+// summary helpers matching upstream `ChopUtil`, `ChoppedLogBlock`,
+// `ChopTreeResult`, `FellTreeResult`, and `WailaUtil`.
+
+/// Maximum log break-effect events emitted per fell (upstream `FellTreeResult.breakLogs`: `4`).
+pub const MAX_LOG_BREAK_EFFECTS: u64 = 4u64
+/// Sampling period for log break effects (upstream: every 3rd log).
+pub const LOG_BREAK_EFFECT_PERIOD: u64 = 3u64
+/// Maximum leaf break-effect events emitted per fell (upstream `FellTreeResult.breakLeaves`: `5`).
+pub const MAX_LEAF_BREAK_EFFECTS: u64 = 5u64
+/// Sampling period for leaf break effects (upstream: every 8th leaf).
+pub const LEAF_BREAK_EFFECT_PERIOD: u64 = 8u64
+/// Minimum squared distance from player for subsequent leaf break effects (upstream: `9.0`).
+pub const LEAF_EFFECT_MIN_DIST_SQ: f64 = 9.0f64
+
+/// One planned `levelEvent(2001, pos, state_id)` break-effect emission.
+@derive(Copy, Eq)
+pub struct BreakEffect {
+    /// Block position.
+    pub pos: BlockPos3
+    /// Block state ID for particles/sound.
+    pub state_id: u32
+}
+
+/// Fixed-capacity lowest-Y collector for `FellTreeResult` break effects (zero heap allocs).
+@derive(Copy, Eq)
+pub struct EffectCollector {
+    /// Collected lowest-Y effects (`0..len`, sorted ascending by `pos.y`).
+    pub items: [BreakEffect; 5]
+    /// Number of stored effects (`0..=cap`).
+    pub len: u64
+    /// Maximum stored effects (`4` for logs, `5` for leaves).
+    pub cap: u64
+    /// Number of candidate blocks seen so far.
+    pub seen: u64
+    /// Sampling period (`3` for logs, `8` for leaves).
+    pub period: u64
+}
+
+/// Creates an `EffectCollector` with `cap` (`<= 5`) and `period` (`>= 1`).
+@budget(max_heap_allocs: 0)
+pub fn EffectCollector.new(cap: u64, period: u64) -> EffectCollector {
+    let z: BreakEffect = BreakEffect { pos: bpos(0i32, 0i32, 0i32), state_id: 0u32 }
+    EffectCollector {
+        items: [z, z, z, z, z]
+        len: 0u64
+        cap: if cap > 5u64 { 5u64 } else { cap }
+        seen: 0u64
+        period: if period == 0u64 { 1u64 } else { period }
+    }
+}
+
+/// Considers `(pos, state_id)` using upstream's `counter++ % period == 0` and keeps the lowest-Y `cap` items.
+@budget(max_heap_allocs: 0)
+pub fn EffectCollector.offer(mut ec: EffectCollector, pos: BlockPos3, state_id: u32) {
+    let idx: u64 = ec.seen
+    ec.seen += 1u64
+    if (idx % ec.period) != 0u64 || ec.cap == 0u64 {
+        return
+    }
+    if ec.len == ec.cap && pos.y >= ec.items[ec.len - 1u64].pos.y {
+        return
+    }
+    let eff: BreakEffect = BreakEffect { pos, state_id }
+    let ins: u64 = 0u64
+    while ins < ec.len && ec.items[ins].pos.y <= pos.y {
+        ins += 1u64
+    }
+    let new_len: u64 = if ec.len < ec.cap { ec.len + 1u64 } else { ec.cap }
+    let j: u64 = new_len - 1u64
+    while j > ins {
+        ec.items[j] = ec.items[j - 1u64]
+        j -= 1u64
+    }
+    ec.items[ins] = eff
+    ec.len = new_len
+}
+
+/// Returns `true` when a leaf at `pos` passes upstream's distance filter for break effects.
+@budget(max_heap_allocs: 0)
+pub fn leaf_effect_passes_distance(
+    has_any_effect: bool,
+    has_player_pos: bool,
+    px: f64,
+    py: f64,
+    pz: f64,
+    pos: BlockPos3,
+) -> bool {
+    if !has_any_effect || !has_player_pos {
+        return true
+    }
+    let dx: f64 = pos.x.to_f64() + 0.5f64 - px
+    let dy: f64 = pos.y.to_f64() + 0.5f64 - py
+    let dz: f64 = pos.z.to_f64() + 0.5f64 - pz
+    dx * dx + dy * dy + dz * dz > LEAF_EFFECT_MIN_DIST_SQ
+}
+
+/// Computes `ChoppedLogBlock.getPlacementShape` from the 6 neighbor `BlockClass` values.
+///
+/// Exact upstream rule:
+/// - `DOWN` is open iff `below` is air or leaves (`isBlockOpen`).
+/// - `UP`, `NORTH`, `SOUTH`, `WEST`, `EAST` are open iff the neighbor is NOT a choppable log.
+@budget(max_heap_allocs: 0)
+pub fn compute_placement_shape(
+    below: BlockClass,
+    above: BlockClass,
+    north: BlockClass,
+    south: BlockClass,
+    west: BlockClass,
+    east: BlockClass,
+) -> u8 {
+    let mask: u8 = 0u8
+    if below.has(BC_AIR) || below.is_leaves() { mask = mask | DIR_DOWN }
+    if !above.is_choppable() { mask = mask | DIR_UP }
+    if !north.is_choppable() { mask = mask | DIR_NORTH }
+    if !south.is_choppable() { mask = mask | DIR_SOUTH }
+    if !west.is_choppable() { mask = mask | DIR_WEST }
+    if !east.is_choppable() { mask = mask | DIR_EAST }
+    shape_for_open_sides(mask)
+}
+
+/// Computes `ChoppedLogBlock.shouldPlaceAsWaterlogged`: `true` iff at least 2 of
+/// `(north, east, south, west, up)` are water sources (never triggered by lava).
+@budget(max_heap_allocs: 0)
+pub fn should_place_waterlogged(
+    north: BlockClass,
+    east: BlockClass,
+    south: BlockClass,
+    west: BlockClass,
+    up: BlockClass,
+) -> bool {
+    let cnt: u8 = 0u8
+    if north.has(BC_WATER_SOURCE) { cnt += 1u8 }
+    if east.has(BC_WATER_SOURCE) { cnt += 1u8 }
+    if south.has(BC_WATER_SOURCE) { cnt += 1u8 }
+    if west.has(BC_WATER_SOURCE) { cnt += 1u8 }
+    if up.has(BC_WATER_SOURCE) { cnt += 1u8 }
+    cnt >= 2u8
+}
+
+/// Evaluates `ChopUtil.canChopWithTool` from resolved tool predicates.
+@budget(max_heap_allocs: 0)
+pub fn can_chop_with_tool_flags(
+    must_use_correct_tool: bool,
+    must_use_fast_tool: bool,
+    block_needs_tool: bool,
+    tool_is_correct: bool,
+    tool_is_fast: bool,
+    allowed_by_list: bool,
+) -> bool {
+    if must_use_correct_tool && block_needs_tool && !tool_is_correct {
+        return false
+    }
+    if must_use_fast_tool && !tool_is_fast {
+        return false
+    }
+    allowed_by_list
+}
+
+/// Resolves `(credit_player_id, credit_tool)` for a felled block under `FellCreditStrategy`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_fell_credit(strategy: FellCreditStrategy, player_id: u32) -> (u32, bool) {
+    match strategy {
+        .None => (0u32, false),
+        .PlayerNotTool => (player_id, false),
+        .PlayerAndTool => (player_id, player_id != 0u32),
+    }
+}
+
+/// Computes how many chops are applied during the felling pass (upstream `min(10, max(0, needed - cur))`).
+@budget(max_heap_allocs: 0)
+pub fn fell_pass_chop_count(base_chops: i32, chops_needed: i32) -> i32 {
+    let diff: i32 = chops_needed - base_chops
+    if diff <= 0i32 {
+        0i32
+    } else if diff > MAX_FELL_PASS_CHOPS {
+        MAX_FELL_PASS_CHOPS
+    } else {
+        diff
+    }
+}
+
+/// Returns `true` when breaking/felling a `ChoppedLogRecord` should drop its `original_state` loot.
+///
+/// Enforces strict conservation: never drops in Creative, never drops when
+/// `dropLootForChoppedBlocks` is `false`, and never double-drops when
+/// `dropLootOnFirstChop` already dropped the block's loot (`loot_dropped == true`).
+@budget(max_heap_allocs: 0)
+pub fn should_drop_chopped_record_loot(
+    is_creative: bool,
+    drop_loot_for_chopped_blocks: bool,
+    already_dropped: bool,
+) -> bool {
+    !is_creative && drop_loot_for_chopped_blocks && !already_dropped
+}
+
+/// Returns `true` when the first chop on a fresh log should immediately drop its original-log loot.
+///
+/// Matches upstream config comment: `dropLootOnFirstChop` does nothing if `dropLootForChoppedBlocks` is `false`.
+@budget(max_heap_allocs: 0)
+pub fn should_drop_on_first_chop(
+    is_creative: bool,
+    drop_loot_for_chopped_blocks: bool,
+    drop_loot_on_first_chop: bool,
+) -> bool {
+    !is_creative && drop_loot_for_chopped_blocks && drop_loot_on_first_chop
+}
+
+/// Result of applying a single non-felling `ChopEntry` to a block's record state.
+pub enum RecordChopStep {
+    /// Block was already at `max_num_chops` (no chops added).
+    NoChange
+    /// Fresh log became a `treechop:chopped_log`.
+    Created {
+        /// Newly created record.
+        pub record: ChoppedLogRecord
+        /// Number of chops added (`>= 1`).
+        pub added: u8
+        /// True when `dropLootOnFirstChop` triggers a single loot roll for `original_state`.
+        pub drop_first_chop_loot: bool
+    }
+    /// Existing `treechop:chopped_log` gained chops.
+    Updated {
+        /// Updated record.
+        pub record: ChoppedLogRecord
+        /// Number of chops added (`>= 1`).
+        pub added: u8
+    }
+}
+
+/// Computes the next `ChoppedLogRecord` for a non-felling chop on `pos` (strict conservation).
+pub fn compute_record_chop_step(
+    pos: PosKey,
+    existing: Option<ChoppedLogRecord>,
+    original_state_name: str,
+    placement_shape: u8,
+    waterlogged: bool,
+    unchopped_radius: u8,
+    max_num_chops: u8,
+    support_factor: f64,
+    num_chops: u8,
+    is_creative: bool,
+    drop_loot_for_chopped: bool,
+    drop_loot_on_first: bool,
+) -> RecordChopStep {
+    if num_chops == 0u8 {
+        return .NoChange
+    }
+    match existing {
+        .Some(prev) => {
+            if prev.chops >= prev.max_num_chops {
+                return .NoChange
+            }
+            let avail: u8 = prev.max_num_chops - prev.chops
+            let added: u8 = if num_chops < avail { num_chops } else { avail }
+            let next: ChoppedLogRecord = ChoppedLogRecord {
+                pos: prev.pos
+                original_state_name: prev.original_state_name.clone()
+                chops: prev.chops + added
+                shape: prev.shape
+                unchopped_radius: prev.unchopped_radius
+                max_num_chops: prev.max_num_chops
+                support_factor: prev.support_factor
+                loot_dropped: prev.loot_dropped
+                waterlogged: prev.waterlogged
+            }
+            .Updated { record: move next, added }
+        },
+        .None => {
+            let max_c: u8 = if max_num_chops == 0u8 { DEFAULT_MAX_NUM_CHOPS } else { max_num_chops }
+            let added: u8 = if num_chops < max_c { num_chops } else { max_c }
+            let drop_now: bool = should_drop_on_first_chop(is_creative, drop_loot_for_chopped, drop_loot_on_first)
+            let rad: u8 = if unchopped_radius < SHAPE_MIN_RADIUS {
+                SHAPE_MIN_RADIUS
+            } else if unchopped_radius > SHAPE_MAX_RADIUS {
+                SHAPE_MAX_RADIUS
+            } else {
+                unchopped_radius
+            }
+            let sup: f64 = if std.f64.is_finite(support_factor) && support_factor >= 0.0f64 && support_factor <= 1000.0f64 {
+                support_factor
+            } else {
+                DEFAULT_LOG_SUPPORT_FACTOR
+            }
+            let rec: ChoppedLogRecord = ChoppedLogRecord {
+                pos
+                original_state_name: original_state_name.clone()
+                chops: added
+                shape: if shape_is_valid(placement_shape) { placement_shape } else { SHAPE_PILLAR_Y }
+                unchopped_radius: rad
+                max_num_chops: max_c
+                support_factor: sup
+                loot_dropped: drop_now
+                waterlogged
+            }
+            .Created { record: move rec, added, drop_first_chop_loot: drop_now }
+        },
+    }
+}
+
+/// Builds a `PendingFellOp` for one felled log block.
+@budget(max_heap_allocs: 0)
+pub fn make_log_fell_op(
+    pos: PosKey,
+    cur_state_id: u32,
+    loot_state_id: u32,
+    waterlogged: bool,
+    water_state_id: u32,
+    was_chopped_log: bool,
+    already_dropped: bool,
+    is_creative: bool,
+    drop_loot_for_chopped: bool,
+    credit_strategy: FellCreditStrategy,
+    player_id: u32,
+) -> PendingFellOp {
+    let (cpid, ctool): (u32, bool) = if is_creative {
+        (0u32, false)
+    } else {
+        resolve_fell_credit(credit_strategy, player_id)
+    }
+    let drop_loot: bool = if is_creative {
+        false
+    } else if was_chopped_log {
+        should_drop_chopped_record_loot(false, drop_loot_for_chopped, already_dropped)
+    } else {
+        true
+    }
+    let replace_id: u32 = if !is_creative && waterlogged { water_state_id } else { 0u32 }
+    PendingFellOp {
+        pos
+        expected_state_id: cur_state_id
+        loot_state_id
+        replace_state_id: replace_id
+        credit_player_id: cpid
+        credit_tool: ctool
+        drop_loot
+        was_chopped_log
+        kind: .Log
+    }
+}
+
+/// Builds a `PendingFellOp` for one felled leaf block matching upstream `FellTreeResult.breakLeaves`
+/// and `LeafDecayOverrides`.
+@budget(max_heap_allocs: 0)
+pub fn make_leaf_fell_op(
+    pos: PosKey,
+    cur_state_id: u32,
+    cls: BlockClass,
+    water_state_id: u32,
+    is_creative: bool,
+    leaves_strategy: FellLeavesStrategy,
+    credit_strategy: FellCreditStrategy,
+    player_id: u32,
+) -> PendingFellOp {
+    if is_creative {
+        return PendingFellOp {
+            pos
+            expected_state_id: cur_state_id
+            loot_state_id: cur_state_id
+            replace_state_id: 0u32
+            credit_player_id: 0u32
+            credit_tool: false
+            drop_loot: false
+            was_chopped_log: false
+            kind: .LeafBreak
+        }
+    }
+    let replace_id: u32 = if cls.waterlogged { water_state_id } else { 0u32 }
+    if cls.has(BC_LEAF_DECAY_EXC) {
+        return PendingFellOp {
+            pos
+            expected_state_id: cur_state_id
+            loot_state_id: cur_state_id
+            replace_state_id: replace_id
+            credit_player_id: player_id
+            credit_tool: false
+            drop_loot: true
+            was_chopped_log: false
+            kind: .LeafExceptionBreak
+        }
+    }
+    if leaves_strategy == .Decay && cls.should_decay() {
+        return PendingFellOp {
+            pos
+            expected_state_id: cur_state_id
+            loot_state_id: cur_state_id
+            replace_state_id: replace_id
+            credit_player_id: 0u32
+            credit_tool: false
+            drop_loot: true
+            was_chopped_log: false
+            kind: .LeafDecay
+        }
+    }
+    let (cpid, ctool): (u32, bool) = resolve_fell_credit(credit_strategy, player_id)
+    PendingFellOp {
+        pos
+        expected_state_id: cur_state_id
+        loot_state_id: cur_state_id
+        replace_state_id: replace_id
+        credit_player_id: cpid
+        credit_tool: ctool
+        drop_loot: true
+        was_chopped_log: false
+        kind: .LeafBreak
+    }
+}
+
+/// High-level outcome of attempting a chop on a block.
+@derive(Copy, Eq)
+pub enum ChopOutcomeKind {
+    /// Block was not chopped (not choppable, wrong tool, not a proper tree, or guarded).
+    Ignored
+    /// Tree was chopped (not yet felled); caller cancels the vanilla block break and plays `thwack`.
+    Chopped
+    /// Tree reached its chop threshold and was felled.
+    Felled
+    /// Tree would require rolling real vanilla loot tables (`TC-GAP-02`), so live execution failed closed
+    /// without voiding blocks or fabricating drops.
+    BlockedOnCoreLoot
+}
+
+/// Probe-friendly summary of a detected tree (mirrors upstream `WailaUtil` for future `TheOneProbe` interop).
+@derive(Copy, Eq)
+pub struct TreeInfoSummary {
+    /// True when the tree satisfies `isAProperTree`.
+    pub is_proper: bool
+    /// Current chops accumulated on the tree's base.
+    pub chops: i32
+    /// Total chops needed to fell the tree.
+    pub chops_needed: i32
+    /// Total detected log blocks.
+    pub log_count: u64
+    /// True when connected leaves were found.
+    pub has_leaves: bool
+}
+
+/// Computes a `TreeInfoSummary` from a completed full `DetectSummary` and `ChopCountCache`.
+@budget(max_heap_allocs: 0)
+pub fn tree_info_from_summary(sum: DetectSummary, mut cache: ChopCountCache) -> TreeInfoSummary {
+    TreeInfoSummary {
+        is_proper: sum.is_proper
+        chops: sum.base_chops
+        chops_needed: num_chops_to_fell(mut cache, sum.mass)
+        log_count: sum.log_count
+        has_leaves: sum.has_leaves
+    }
+}

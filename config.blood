@@ -1,0 +1,642 @@
+namespace treechop
+
+// Complete upstream `0.19.4` Common and Client configuration (`ConfigHandler`),
+// plus exact `ChopCounting` (`LINEAR` / `LOGARITHMIC`, `DOWN` / `NEAREST` / `UP`)
+// with a reload-invalidated 1024-entry cache.
+
+/// Size of the reload-invalidated `ChopCountCache` (matches upstream `ChopCounting.CACHE_SIZE`).
+pub const CHOP_CACHE_SIZE: u64 = 1024u64
+
+/// Default `treeDetection.logs.blocks` CSV matching upstream `ConfigHandler`.
+pub const DEFAULT_LOGS_BLOCKS: str = "#treechop:choppables,#minecraft:logs"
+/// Default `treeDetection.logs.exceptions` CSV matching upstream `ConfigHandler`.
+pub const DEFAULT_LOGS_EXCEPTIONS: str = "minecraft:bamboo,#dynamictrees:branches,dynamictrees:trunk_shell"
+/// Default `treeDetection.leaves.blocks` CSV matching upstream `ConfigHandler`.
+pub const DEFAULT_LEAVES_BLOCKS: str = "#treechop:leaves_like,#minecraft:leaves,pamhc2trees:pam[a-z]+"
+/// Default `treeDetection.leaves.exceptions` CSV matching upstream `ConfigHandler`.
+pub const DEFAULT_LEAVES_EXCEPTIONS: str = ""
+/// Default `compatibility.general.blacklist.items` CSV matching upstream `ConfigHandler`.
+pub const DEFAULT_BLACKLIST_ITEMS: str = "botania:terra_axe,@lumberjack,mekanism:atomic_disassembler,practicaltools:diamond_greataxe,practicaltools:golden_greataxe,practicaltools:iron_greataxe,practicaltools:netherite_greataxe,twilightforest:giant_pickaxe"
+/// Default `compatibility.trees.hugeMushrooms.logs` CSV.
+pub const DEFAULT_MUSHROOM_LOGS: str = "#c:mushroom_stems"
+/// Default `compatibility.trees.hugeMushrooms.leaves` CSV.
+pub const DEFAULT_MUSHROOM_LEAVES: str = "#c:mushroom_caps"
+/// Default `compatibility.trees.hugeFungi.logs` CSV.
+pub const DEFAULT_FUNGUS_LOGS: str = "#minecraft:crimson_stems,#minecraft:warped_stems"
+/// Default `compatibility.trees.hugeFungi.leaves` CSV.
+pub const DEFAULT_FUNGUS_LEAVES: str = "#minecraft:wart_blocks,minecraft:shroomlight"
+/// Default `compatibility.trees.problematicLeavesTrees.logs` CSV.
+pub const DEFAULT_PROB_LOGS: str = "tropicraft:.*_log(_.*)?,mysticbiomes:.*_log,betternether:.*_bark,betternether:.*_log,alexscaves:.*_log,alexscaves:pewen_wood"
+/// Default `compatibility.trees.problematicLeavesTrees.leaves` CSV.
+pub const DEFAULT_PROB_LEAVES: str = "tropicraft:.*_leaves(_.*)?,betternether:.*_leaves,regions_unexplored:brimwood_leaves,alexscaves:.*_branch,alexscaves:pewen_pines"
+/// Default `compatibility.trees.leafDecayExceptions` CSV.
+pub const DEFAULT_LEAF_DECAY_EXCEPTIONS: str = "#spectrum:colored_leaves"
+
+/// Chop-counting formula matching upstream `ChopCountingAlgorithm`.
+@derive(Copy, Eq)
+pub enum ChopCountingAlgorithm {
+    /// `chopsPerBlock * x + baseNumChops`.
+    Linear
+    /// `1 + a * ln(1 + (x - 1) / a)`.
+    Logarithmic
+}
+
+/// Rounding mode matching upstream `Rounder`.
+@derive(Copy, Eq)
+pub enum Rounder {
+    /// `floor(value)`.
+    Down
+    /// `floor(value + 0.5)` (matches Java `Math.round`).
+    Nearest
+    /// `ceil(value)`.
+    Up
+}
+
+/// Leaf handling on tree felling, matching upstream `FellLeavesStrategy`.
+@derive(Copy, Eq)
+pub enum FellLeavesStrategy {
+    /// Leave leaves untouched.
+    Ignore
+    /// Break leaves using the configured `FellCreditStrategy`.
+    Break
+    /// Decay leaves (`persistent=false, distance=7` natural drop, no player/tool credit).
+    Decay
+}
+
+/// Who receives credit for indirectly felled blocks, matching upstream `FellCreditStrategy`.
+@derive(Copy, Eq)
+pub enum FellCreditStrategy {
+    /// No player and empty tool.
+    None
+    /// Acting player and empty tool.
+    PlayerNotTool
+    /// Acting player and main-hand tool (Fortune / Silk Touch).
+    PlayerAndTool
+}
+
+/// Item-list polarity matching upstream `ListType`.
+@derive(Copy, Eq)
+pub enum ListType {
+    /// Listed items cannot chop; all others can.
+    Blacklist
+    /// Only listed items can chop.
+    Whitelist
+}
+
+/// Copyable scalar subset of chop-counting parameters (for zero-alloc hot calls).
+@derive(Copy, Eq)
+pub struct ChopCountParams {
+    /// Formula selector.
+    pub algorithm: ChopCountingAlgorithm
+    /// Rounding mode.
+    pub rounding: Rounder
+    /// Whether required chops may exceed block count.
+    pub can_require_more_than_blocks: bool
+    /// Logarithmic steepness `a` (`0.0..=10000.0`, default `10.0`).
+    pub logarithmic_a: f64
+    /// Linear slope `chopsPerBlock` (`0.0..=7.0`, default `1.0`).
+    pub linear_m: f64
+    /// Linear intercept `baseNumChops` (`-10000.0..=10000.0`, default `0.0`).
+    pub linear_b: f64
+}
+
+/// Reload-invalidated 1024-entry chop-count cache (fixes upstream's stale-on-reload static cache).
+pub struct ChopCountCache {
+    /// Cached values for `support` in `0..1024`.
+    pub values: Vec<i32>
+    /// Number of populated entries starting at `0` (`values[0] = 0`).
+    pub populated: u64
+    /// Parameters currently cached.
+    pub params: ChopCountParams
+}
+
+/// Upstream `ConfigHandler.Common` configuration (all non-Forge-only options in `0.19.4`).
+pub struct CommonConfig {
+    /// `mod.enabled` (default `true`).
+    pub enabled: bool
+    /// `mod.printDebugInfo` (default `true`).
+    pub print_debug_info: bool
+    /// `permissions.<field>.canBe<Value>` (all 8 flags, default all `true`).
+    pub permissions: Permissions
+    /// `general.dropLootForChoppedBlocks` (default `true`).
+    pub drop_loot_for_chopped_blocks: bool
+    /// `general.dropLootOnFirstChop` (default `false`; ignored when `drop_loot_for_chopped_blocks` is `false`).
+    pub drop_loot_on_first_chop: bool
+    /// `treeDetection.maxTreeBlocks` (`1..=8096`, default `1024`).
+    pub max_tree_blocks: u32
+    /// `treeDetection.maxLeavesBlocks` (`1..=8096`, default `1024`).
+    pub max_leaves_blocks: u32
+    /// `treeDetection.breakOrDecayLeaves` (default `Decay`).
+    pub fell_leaves_strategy: FellLeavesStrategy
+    /// `treeDetection.fellCredit` (default `None`).
+    pub fell_credit_strategy: FellCreditStrategy
+    /// `treeDetection.ignorePersistentLeaves` (default `true`).
+    pub ignore_persistent_leaves: bool
+    /// `treeDetection.maxBreakLeavesDistance` (`0..=16`, default `7`).
+    pub max_break_leaves_distance: u32
+    /// `treeDetection.logs.blocks`.
+    pub logs_blocks: ResourceList
+    /// `treeDetection.logs.exceptions`.
+    pub logs_exceptions: ResourceList
+    /// `treeDetection.leaves.blocks`.
+    pub leaves_blocks: ResourceList
+    /// `treeDetection.leaves.exceptions`.
+    pub leaves_exceptions: ResourceList
+    /// `chopCounting.*` parameters.
+    pub chop_counting: ChopCountParams
+    /// `compatibility.general.choppingRequiresCorrectToolForDrops` (default `true`).
+    pub must_use_correct_tool_for_drops: bool
+    /// `compatibility.general.choppingRequiresFastBreakingTool` (default `false`).
+    pub must_use_fast_breaking_tool: bool
+    /// `compatibility.general.preventChoppingOnRightClick` (default `false`).
+    pub prevent_chopping_on_right_click: bool
+    /// `compatibility.general.preventChopRecursion` (default `true`).
+    pub prevent_chop_recursion: bool
+    /// `compatibility.general.blacklist.blacklistOrWhitelist` (default `Blacklist`).
+    pub items_list_type: ListType
+    /// `compatibility.general.blacklist.items`.
+    pub items_list: ResourceList
+    /// `compatibility.general.fakePlayerChopSettings.choppingEnabled` (default `false`).
+    pub fake_player_chopping_enabled: bool
+    /// `compatibility.general.fakePlayerChopSettings.treesMustHaveLeaves` (default `true`).
+    pub fake_player_trees_must_have_leaves: bool
+    /// `compatibility.trees.hugeMushrooms.logs`.
+    pub mushroom_logs: ResourceList
+    /// `compatibility.trees.hugeMushrooms.leaves`.
+    pub mushroom_leaves: ResourceList
+    /// `compatibility.trees.hugeFungi.logs`.
+    pub fungus_logs: ResourceList
+    /// `compatibility.trees.hugeFungi.leaves`.
+    pub fungus_leaves: ResourceList
+    /// `compatibility.trees.problematicLeavesTrees.logs`.
+    pub prob_logs: ResourceList
+    /// `compatibility.trees.problematicLeavesTrees.leaves`.
+    pub prob_leaves: ResourceList
+    /// `compatibility.trees.leafDecayExceptions`.
+    pub leaf_decay_exceptions: ResourceList
+    /// `compatibility.API.verbose` (default `false`).
+    pub verbose_api: bool
+}
+
+/// Upstream `ConfigHandler.Client` configuration (all 10 options in `0.19.4`).
+@derive(Copy, Eq)
+pub struct ClientConfig {
+    /// `chopping.choppingEnabled` (default `true`).
+    pub chopping_enabled: bool
+    /// `chopping.sneakBehavior` (default `InvertChopping`).
+    pub sneak_behavior: SneakBehavior
+    /// `chopping.treesMustHaveLeaves` (default `true`).
+    pub trees_must_have_leaves: bool
+    /// `chopping.chopInCreativeMode` (default `false`).
+    pub chop_in_creative_mode: bool
+    /// `visuals.removeBarkOnInteriorLogs` (default `true`).
+    pub remove_bark_on_interior_logs: bool
+    /// `visuals.choppingIndicator.enabled` (default `true`).
+    pub show_chopping_indicators: bool
+    /// `visuals.choppingIndicator.xOffset` (`-256..=256`, default `16`).
+    pub indicator_x_offset: i32
+    /// `visuals.choppingIndicator.yOffset` (`-256..=256`, default `0`).
+    pub indicator_y_offset: i32
+    /// `settingsScreen.showFeedbackMessages` (default `true`).
+    pub show_feedback_messages: bool
+    /// `settingsScreen.showTooltips` (default `true`).
+    pub show_tooltips: bool
+}
+
+/// Combined common and client configuration.
+pub struct TreeChopConfig {
+    /// Server/common gameplay configuration.
+    pub common: CommonConfig
+    /// Client-local preference and visual configuration.
+    pub client: ClientConfig
+}
+
+/// Evaluates `ListType.accepts(in_list)` matching upstream `ListType`.
+@budget(max_heap_allocs: 0)
+pub fn list_type_accepts(lt: ListType, in_list: bool) -> bool {
+    match lt {
+        .Blacklist => !in_list,
+        .Whitelist => in_list,
+    }
+}
+
+/// Returns upstream default `ChopCountParams`.
+@budget(max_heap_allocs: 0)
+pub fn ChopCountParams.defaults() -> ChopCountParams {
+    ChopCountParams {
+        algorithm: .Logarithmic
+        rounding: .Nearest
+        can_require_more_than_blocks: false
+        logarithmic_a: 10.0f64
+        linear_m: 1.0f64
+        linear_b: 0.0f64
+    }
+}
+
+/// Rounds a finite `f64` using `rounder`, matching Java `Math.floor`/`Math.round`/`Math.ceil`, clamped to `i32`.
+@budget(max_heap_allocs: 0)
+pub fn round_chops(rounder: Rounder, val: f64) -> i32 {
+    if !std.f64.is_finite(val) {
+        return 1i32
+    }
+    let r: f64 = match rounder {
+        .Down => std.f64.floor(val),
+        .Nearest => std.f64.floor(val + 0.5f64),
+        .Up => std.f64.ceil(val),
+    }
+    if r <= 0.0f64 {
+        0i32
+    } else if r >= 1_000_000.0f64 {
+        1_000_000i32
+    } else {
+        r.to_i32()
+    }
+}
+
+/// Computes exact required chops for integer tree `support` (`numBlocks`), matching upstream `ChopCountingAlgorithm`.
+///
+/// Returns `0` for `support <= 0` (matching upstream `ChopCounting.cache[0] == 0`), and at least `1` for `support >= 1`.
+@budget(max_heap_allocs: 0)
+pub fn calculate_chops(params: ChopCountParams, support: i32) -> i32 {
+    if support <= 0i32 {
+        return 0i32
+    }
+    let x: f64 = support.to_f64()
+    let raw: f64 = match params.algorithm {
+        .Linear => {
+            let m: f64 = clamp_f64(params.linear_m, 0.0f64, 7.0f64, 1.0f64)
+            let b: f64 = clamp_f64(params.linear_b, -10000.0f64, 10000.0f64, 0.0f64)
+            m * x + b
+        },
+        .Logarithmic => {
+            let a: f64 = clamp_f64(params.logarithmic_a, 0.0f64, 10000.0f64, 10.0f64)
+            if a <= 0.0f64 || support == 1i32 {
+                1.0f64
+            } else {
+                1.0f64 + a * std.f64.ln(1.0f64 + (x - 1.0f64) / a)
+            }
+        },
+    }
+    let rounded: i32 = round_chops(params.rounding, raw)
+    let count: i32 = if rounded < 1i32 { 1i32 } else { rounded }
+    if params.can_require_more_than_blocks {
+        count
+    } else if count > support {
+        support
+    } else {
+        count
+    }
+}
+
+/// Creates a pre-allocated 1024-entry `ChopCountCache`.
+pub fn ChopCountCache.new(params: ChopCountParams) -> ChopCountCache {
+    ChopCountCache {
+        values: Vec.filled<i32>(CHOP_CACHE_SIZE, 0i32)
+        populated: 1u64
+        params
+    }
+}
+
+/// Resets the cache to new `params` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn ChopCountCache.reset(mut c: ChopCountCache, params: ChopCountParams) {
+    c.params = params
+    c.populated = 1u64
+    if !c.values.is_empty() {
+        c.values[0u64] = 0i32
+    }
+}
+
+/// Looks up (and lazily fills) the required chop count for `support` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ChopCountCache.get(mut c: ChopCountCache, support: i32) -> i32 {
+    if support <= 0i32 {
+        return 0i32
+    }
+    let idx: u64 = support.to_u64()
+    if idx < c.values.len() {
+        while c.populated <= idx {
+            let n: i32 = c.populated.to_i32()
+            c.values[c.populated] = calculate_chops(c.params, n)
+            c.populated += 1u64
+        }
+        return c.values[idx]
+    }
+    calculate_chops(c.params, support)
+}
+
+/// Converts floating-point tree `mass` to integer `support` and checks `enoughChopsToFell`.
+@budget(max_heap_allocs: 0)
+pub fn enough_chops_to_fell(mut cache: ChopCountCache, chops: i32, mass: f64) -> bool {
+    let support: i32 = mass_to_support(mass, false)
+    cache.get(support) <= chops
+}
+
+/// Converts floating-point tree `mass` to `numChopsToFell` (`max(1, (int) mass)`).
+@budget(max_heap_allocs: 0)
+pub fn num_chops_to_fell(mut cache: ChopCountCache, mass: f64) -> i32 {
+    let support: i32 = mass_to_support(mass, true)
+    cache.get(support)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mass_to_support(mass: f64, min_one: bool) -> i32 {
+    if !std.f64.is_finite(mass) || mass <= 0.0f64 {
+        return if min_one { 1i32 } else { 0i32 }
+    }
+    let f: f64 = std.f64.floor(mass)
+    let v: i32 = if f >= 1_000_000.0f64 { 1_000_000i32 } else { f.to_i32() }
+    if min_one && v < 1i32 { 1i32 } else { v }
+}
+
+/// Returns upstream default `CommonConfig`.
+pub fn CommonConfig.defaults() -> CommonConfig {
+    CommonConfig {
+        enabled: true
+        print_debug_info: true
+        permissions: Permissions.all()
+        drop_loot_for_chopped_blocks: true
+        drop_loot_on_first_chop: false
+        max_tree_blocks: 1024u32
+        max_leaves_blocks: 1024u32
+        fell_leaves_strategy: .Decay
+        fell_credit_strategy: .None
+        ignore_persistent_leaves: true
+        max_break_leaves_distance: 7u32
+        logs_blocks: parse_resource_list(DEFAULT_LOGS_BLOCKS)
+        logs_exceptions: parse_resource_list(DEFAULT_LOGS_EXCEPTIONS)
+        leaves_blocks: parse_resource_list(DEFAULT_LEAVES_BLOCKS)
+        leaves_exceptions: parse_resource_list(DEFAULT_LEAVES_EXCEPTIONS)
+        chop_counting: ChopCountParams.defaults()
+        must_use_correct_tool_for_drops: true
+        must_use_fast_breaking_tool: false
+        prevent_chopping_on_right_click: false
+        prevent_chop_recursion: true
+        items_list_type: .Blacklist
+        items_list: parse_resource_list(DEFAULT_BLACKLIST_ITEMS)
+        fake_player_chopping_enabled: false
+        fake_player_trees_must_have_leaves: true
+        mushroom_logs: parse_resource_list(DEFAULT_MUSHROOM_LOGS)
+        mushroom_leaves: parse_resource_list(DEFAULT_MUSHROOM_LEAVES)
+        fungus_logs: parse_resource_list(DEFAULT_FUNGUS_LOGS)
+        fungus_leaves: parse_resource_list(DEFAULT_FUNGUS_LEAVES)
+        prob_logs: parse_resource_list(DEFAULT_PROB_LOGS)
+        prob_leaves: parse_resource_list(DEFAULT_PROB_LEAVES)
+        leaf_decay_exceptions: parse_resource_list(DEFAULT_LEAF_DECAY_EXCEPTIONS)
+        verbose_api: false
+    }
+}
+
+/// Returns upstream default `ClientConfig`.
+@budget(max_heap_allocs: 0)
+pub fn ClientConfig.defaults() -> ClientConfig {
+    ClientConfig {
+        chopping_enabled: true
+        sneak_behavior: .InvertChopping
+        trees_must_have_leaves: true
+        chop_in_creative_mode: false
+        remove_bark_on_interior_logs: true
+        show_chopping_indicators: true
+        indicator_x_offset: 16i32
+        indicator_y_offset: 0i32
+        show_feedback_messages: true
+        show_tooltips: true
+    }
+}
+
+/// Converts `ClientConfig`'s 4 chopping defaults into a `ChopSettings`.
+@budget(max_heap_allocs: 0)
+pub fn ClientConfig.to_chop_settings(c: ClientConfig) -> ChopSettings {
+    ChopSettings {
+        chopping_enabled: c.chopping_enabled
+        sneak_behavior: c.sneak_behavior
+        trees_must_have_leaves: c.trees_must_have_leaves
+        chop_in_creative_mode: c.chop_in_creative_mode
+    }
+}
+
+/// Returns `ChopSettings` used for fake/non-player actors (`ConfigHandler.fakePlayerChopSettings`).
+@budget(max_heap_allocs: 0)
+pub fn fake_player_settings(cfg: CommonConfig) -> ChopSettings {
+    ChopSettings {
+        chopping_enabled: cfg.fake_player_chopping_enabled
+        sneak_behavior: .InvertChopping
+        trees_must_have_leaves: cfg.fake_player_trees_must_have_leaves
+        chop_in_creative_mode: false
+    }
+}
+
+/// Returns upstream default `TreeChopConfig`.
+pub fn TreeChopConfig.defaults() -> TreeChopConfig {
+    TreeChopConfig {
+        common: CommonConfig.defaults()
+        client: ClientConfig.defaults()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(v) {
+        fallback
+    } else if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, bool_str(fallback))
+    let t: str = raw.trim().clone()
+    if ascii_eq_ignore_case(t, "true") || t == "1" {
+        true
+    } else if ascii_eq_ignore_case(t, "false") || t == "0" {
+        false
+    } else {
+        fallback
+    }
+}
+
+priv fn cfg_u32(key: str, fallback: u32, lo: u32, hi: u32) -> u32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "$fallback")
+    let t: str = raw.trim().clone()
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(v) = parsed else { return fallback }
+    if v < lo.to_i64() {
+        lo
+    } else if v > hi.to_i64() {
+        hi
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn cfg_i32(key: str, fallback: i32, lo: i32, hi: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "$fallback")
+    let t: str = raw.trim().clone()
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(v) = parsed else { return fallback }
+    if v < lo.to_i64() {
+        lo
+    } else if v > hi.to_i64() {
+        hi
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn cfg_f64(key: str, fallback: f64, fallback_str: str, lo: f64, hi: f64) -> f64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, fallback_str)
+    let t: str = raw.trim().clone()
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(v) = parsed else { return fallback }
+    clamp_f64(v, lo, hi, fallback)
+}
+
+/// Parses `FellLeavesStrategy` (case-insensitive ASCII).
+@budget(max_heap_allocs: 0)
+pub fn parse_fell_leaves_strategy(s: str) -> Option<FellLeavesStrategy> {
+    if ascii_eq_ignore_case(s, "IGNORE") { .Some(.Ignore) }
+    else if ascii_eq_ignore_case(s, "BREAK") { .Some(.Break) }
+    else if ascii_eq_ignore_case(s, "DECAY") { .Some(.Decay) }
+    else { .None }
+}
+
+/// Parses `FellCreditStrategy` (case-insensitive ASCII).
+@budget(max_heap_allocs: 0)
+pub fn parse_fell_credit_strategy(s: str) -> Option<FellCreditStrategy> {
+    if ascii_eq_ignore_case(s, "NONE") { .Some(.None) }
+    else if ascii_eq_ignore_case(s, "PLAYER_NOT_TOOL") { .Some(.PlayerNotTool) }
+    else if ascii_eq_ignore_case(s, "PLAYER_AND_TOOL") { .Some(.PlayerAndTool) }
+    else { .None }
+}
+
+/// Parses `ChopCountingAlgorithm` (case-insensitive ASCII).
+@budget(max_heap_allocs: 0)
+pub fn parse_chop_algorithm(s: str) -> Option<ChopCountingAlgorithm> {
+    if ascii_eq_ignore_case(s, "LINEAR") { .Some(.Linear) }
+    else if ascii_eq_ignore_case(s, "LOGARITHMIC") { .Some(.Logarithmic) }
+    else { .None }
+}
+
+/// Parses `Rounder` (case-insensitive ASCII).
+@budget(max_heap_allocs: 0)
+pub fn parse_rounder(s: str) -> Option<Rounder> {
+    if ascii_eq_ignore_case(s, "DOWN") { .Some(.Down) }
+    else if ascii_eq_ignore_case(s, "NEAREST") { .Some(.Nearest) }
+    else if ascii_eq_ignore_case(s, "UP") { .Some(.Up) }
+    else { .None }
+}
+
+/// Parses `ListType` (case-insensitive ASCII).
+@budget(max_heap_allocs: 0)
+pub fn parse_list_type(s: str) -> Option<ListType> {
+    if ascii_eq_ignore_case(s, "BLACKLIST") { .Some(.Blacklist) }
+    else if ascii_eq_ignore_case(s, "WHITELIST") { .Some(.Whitelist) }
+    else { .None }
+}
+
+/// Loads and validates all common and client config options from `marrow.Save`.
+pub fn load_config() -> TreeChopConfig needs { marrow.Save } {
+    let perms: Permissions = Permissions.all()
+    perms.set(.Chopping, 1u8, cfg_bool("treechop.permissions.choppingEnabled.canBeTrue", true))
+    perms.set(.Chopping, 0u8, cfg_bool("treechop.permissions.choppingEnabled.canBeFalse", true))
+    perms.set(.SneakBehavior, 0u8, cfg_bool("treechop.permissions.sneakBehavior.canBeNone", true))
+    perms.set(.SneakBehavior, 1u8, cfg_bool("treechop.permissions.sneakBehavior.canBeInvertChopping", true))
+    perms.set(.TreesMustHaveLeaves, 1u8, cfg_bool("treechop.permissions.treeMustHaveLeaves.canBeTrue", true))
+    perms.set(.TreesMustHaveLeaves, 0u8, cfg_bool("treechop.permissions.treeMustHaveLeaves.canBeFalse", true))
+    perms.set(.ChopInCreativeMode, 1u8, cfg_bool("treechop.permissions.chopInCreativeMode.canBeTrue", true))
+    perms.set(.ChopInCreativeMode, 0u8, cfg_bool("treechop.permissions.chopInCreativeMode.canBeFalse", true))
+
+    let fl_raw: str = marrow.Save.cfg_get("treechop.treeDetection.breakOrDecayLeaves", "DECAY")
+    let fc_raw: str = marrow.Save.cfg_get("treechop.treeDetection.fellCredit", "NONE")
+    let alg_raw: str = marrow.Save.cfg_get("treechop.chopCounting.algorithm", "LOGARITHMIC")
+    let rnd_raw: str = marrow.Save.cfg_get("treechop.chopCounting.rounding", "NEAREST")
+    let lt_raw: str = marrow.Save.cfg_get("treechop.compatibility.general.blacklist.blacklistOrWhitelist", "BLACKLIST")
+    let sb_raw: str = marrow.Save.cfg_get("treechop.client.chopping.sneakBehavior", "INVERT_CHOPPING")
+
+    let common: CommonConfig = CommonConfig {
+        enabled: cfg_bool("treechop.mod.enabled", true)
+        print_debug_info: cfg_bool("treechop.mod.printDebugInfo", true)
+        permissions: perms
+        drop_loot_for_chopped_blocks: cfg_bool("treechop.general.dropLootForChoppedBlocks", true)
+        drop_loot_on_first_chop: cfg_bool("treechop.general.dropLootOnFirstChop", false)
+        max_tree_blocks: cfg_u32("treechop.treeDetection.maxTreeBlocks", 1024u32, 1u32, MAX_CONFIG_BLOCKS)
+        max_leaves_blocks: cfg_u32("treechop.treeDetection.maxLeavesBlocks", 1024u32, 1u32, MAX_CONFIG_BLOCKS)
+        fell_leaves_strategy: parse_fell_leaves_strategy(fl_raw.trim()) ?? .Decay
+        fell_credit_strategy: parse_fell_credit_strategy(fc_raw.trim()) ?? .None
+        ignore_persistent_leaves: cfg_bool("treechop.treeDetection.ignorePersistentLeaves", true)
+        max_break_leaves_distance: cfg_u32("treechop.treeDetection.maxBreakLeavesDistance", 7u32, 0u32, MAX_CONFIG_LEAVES_DIST)
+        logs_blocks: parse_resource_list(marrow.Save.cfg_get("treechop.treeDetection.logs.blocks", DEFAULT_LOGS_BLOCKS))
+        logs_exceptions: parse_resource_list(marrow.Save.cfg_get("treechop.treeDetection.logs.exceptions", DEFAULT_LOGS_EXCEPTIONS))
+        leaves_blocks: parse_resource_list(marrow.Save.cfg_get("treechop.treeDetection.leaves.blocks", DEFAULT_LEAVES_BLOCKS))
+        leaves_exceptions: parse_resource_list(marrow.Save.cfg_get("treechop.treeDetection.leaves.exceptions", DEFAULT_LEAVES_EXCEPTIONS))
+        chop_counting: ChopCountParams {
+            algorithm: parse_chop_algorithm(alg_raw.trim()) ?? .Logarithmic
+            rounding: parse_rounder(rnd_raw.trim()) ?? .Nearest
+            can_require_more_than_blocks: cfg_bool("treechop.chopCounting.canRequireMoreChopsThanBlocks", false)
+            logarithmic_a: cfg_f64("treechop.chopCounting.logarithmic.a", 10.0f64, "10.0", 0.0f64, 10000.0f64)
+            linear_m: cfg_f64("treechop.chopCounting.linear.chopsPerBlock", 1.0f64, "1.0", 0.0f64, 7.0f64)
+            linear_b: cfg_f64("treechop.chopCounting.linear.baseNumChops", 0.0f64, "0.0", -10000.0f64, 10000.0f64)
+        }
+        must_use_correct_tool_for_drops: cfg_bool("treechop.compatibility.general.choppingRequiresCorrectToolForDrops", true)
+        must_use_fast_breaking_tool: cfg_bool("treechop.compatibility.general.choppingRequiresFastBreakingTool", false)
+        prevent_chopping_on_right_click: cfg_bool("treechop.compatibility.general.preventChoppingOnRightClick", false)
+        prevent_chop_recursion: cfg_bool("treechop.compatibility.general.preventChopRecursion", true)
+        items_list_type: parse_list_type(lt_raw.trim()) ?? .Blacklist
+        items_list: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.general.blacklist.items", DEFAULT_BLACKLIST_ITEMS))
+        fake_player_chopping_enabled: cfg_bool("treechop.compatibility.general.fakePlayerChopSettings.choppingEnabled", false)
+        fake_player_trees_must_have_leaves: cfg_bool("treechop.compatibility.general.fakePlayerChopSettings.treesMustHaveLeaves", true)
+        mushroom_logs: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.trees.hugeMushrooms.logs", DEFAULT_MUSHROOM_LOGS))
+        mushroom_leaves: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.trees.hugeMushrooms.leaves", DEFAULT_MUSHROOM_LEAVES))
+        fungus_logs: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.trees.hugeFungi.logs", DEFAULT_FUNGUS_LOGS))
+        fungus_leaves: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.trees.hugeFungi.leaves", DEFAULT_FUNGUS_LEAVES))
+        prob_logs: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.trees.problematicLeavesTrees.logs", DEFAULT_PROB_LOGS))
+        prob_leaves: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.trees.problematicLeavesTrees.leaves", DEFAULT_PROB_LEAVES))
+        leaf_decay_exceptions: parse_resource_list(marrow.Save.cfg_get("treechop.compatibility.trees.leafDecayExceptions", DEFAULT_LEAF_DECAY_EXCEPTIONS))
+        verbose_api: cfg_bool("treechop.compatibility.API.verbose", false)
+    }
+
+    let client: ClientConfig = ClientConfig {
+        chopping_enabled: cfg_bool("treechop.client.chopping.choppingEnabled", true)
+        sneak_behavior: sneak_parse(sb_raw.trim()) ?? .InvertChopping
+        trees_must_have_leaves: cfg_bool("treechop.client.chopping.treesMustHaveLeaves", true)
+        chop_in_creative_mode: cfg_bool("treechop.client.chopping.chopInCreativeMode", false)
+        remove_bark_on_interior_logs: cfg_bool("treechop.client.visuals.removeBarkOnInteriorLogs", true)
+        show_chopping_indicators: cfg_bool("treechop.client.visuals.choppingIndicator.enabled", true)
+        indicator_x_offset: cfg_i32("treechop.client.visuals.choppingIndicator.xOffset", 16i32, -256i32, 256i32)
+        indicator_y_offset: cfg_i32("treechop.client.visuals.choppingIndicator.yOffset", 0i32, -256i32, 256i32)
+        show_feedback_messages: cfg_bool("treechop.client.settingsScreen.showFeedbackMessages", true)
+        show_tooltips: cfg_bool("treechop.client.settingsScreen.showTooltips", true)
+    }
+
+    TreeChopConfig { common, client }
+}
+
+/// Persists client-local UI preferences toggled from `ClientSettingsScreen` (never persists open-screen state).
+pub fn save_client_prefs(c: ClientConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set("treechop.client.visuals.choppingIndicator.enabled", bool_str(c.show_chopping_indicators))
+    marrow.Save.cfg_set("treechop.client.settingsScreen.showFeedbackMessages", bool_str(c.show_feedback_messages))
+    marrow.Save.cfg_set("treechop.client.settingsScreen.showTooltips", bool_str(c.show_tooltips))
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "treechop"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "ai", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] },
+        Dep { name: "theme", caps: [] },
+    ]
+}

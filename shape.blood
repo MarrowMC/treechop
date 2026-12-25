@@ -1,0 +1,325 @@
+namespace treechop
+
+// Exact 56-variant `ChoppedLogShape` table, `openSides` lookup (64 entries),
+// progressive bounding-box math (`radius = 1..=8`), and `MSH2` state-key
+// encoding matching upstream `ht.treechop.common.properties.ChoppedLogShape`.
+
+/// Total number of `ChoppedLogShape` variants in upstream `0.19.4`.
+pub const SHAPE_COUNT: u8 = 56u8
+/// Minimum chopped-log radius in 1/16-block pixels.
+pub const SHAPE_MIN_RADIUS: u8 = 1u8
+/// Maximum (unchopped) radius in 1/16-block pixels.
+pub const SHAPE_MAX_RADIUS: u8 = 8u8
+/// Minimum `chops` blockstate property value.
+pub const CHOPS_PROP_MIN: u8 = 1u8
+/// Maximum `chops` blockstate property value.
+pub const CHOPS_PROP_MAX: u8 = 7u8
+/// Total `(chops, shape)` visual/shape combinations (`7 * 56 = 392`).
+pub const CHOPPED_SHAPE_STATE_COUNT: u32 = 392u32
+
+/// Ordinal for `PILLAR_Y` (`"pillar"`).
+pub const SHAPE_PILLAR_Y: u8 = 0u8
+/// Ordinal for `PILLAR_Z` (`"pillar_z"`).
+pub const SHAPE_PILLAR_Z: u8 = 8u8
+/// Ordinal for `PILLAR_X` (`"pillar_x"`).
+pub const SHAPE_PILLAR_X: u8 = 13u8
+/// Ordinal for `CORNER_NW` (`"corner_nw"`).
+pub const SHAPE_CORNER_NW: u8 = 35u8
+/// Ordinal for `CORNER_SW` (`"corner_sw"`).
+pub const SHAPE_CORNER_SW: u8 = 37u8
+/// Ordinal for `CORNER_NE` (`"corner_ne"`).
+pub const SHAPE_CORNER_NE: u8 = 40u8
+/// Ordinal for `CORNER_SE` (`"corner_se"`).
+pub const SHAPE_CORNER_SE: u8 = 44u8
+/// Ordinal for `SIDE_W` (`"side_w"`).
+pub const SHAPE_SIDE_W: u8 = 50u8
+/// Ordinal for `SIDE_N` (`"side_n"`).
+pub const SHAPE_SIDE_N: u8 = 51u8
+/// Ordinal for `SIDE_E` (`"side_e"`).
+pub const SHAPE_SIDE_E: u8 = 52u8
+/// Ordinal for `SIDE_S` (`"side_s"`).
+pub const SHAPE_SIDE_S: u8 = 53u8
+/// Ordinal for `SIDE_U` (`"side_u"`).
+pub const SHAPE_SIDE_U: u8 = 54u8
+/// Ordinal for `SIDE_D` (`"side_d"`).
+pub const SHAPE_SIDE_D: u8 = 55u8
+
+/// Axis-aligned bounding box in integer 1/16-block pixel coordinates (`0..=16`).
+@derive(Copy, Eq)
+pub struct PixelBox {
+    /// Minimum X (`0..=16`).
+    pub min_x: u8
+    /// Minimum Y (`0..=16`).
+    pub min_y: u8
+    /// Minimum Z (`0..=16`).
+    pub min_z: u8
+    /// Maximum X (`0..=16`).
+    pub max_x: u8
+    /// Maximum Y (`0..=16`).
+    pub max_y: u8
+    /// Maximum Z (`0..=16`).
+    pub max_z: u8
+}
+
+/// Returns `true` when `ord` is a valid `ChoppedLogShape` ordinal (`0..56`).
+@budget(max_heap_allocs: 0)
+pub fn shape_is_valid(ord: u8) -> bool {
+    ord < SHAPE_COUNT
+}
+
+/// Returns the 6-bit `openSides` mask (`DIR_*`) for `ChoppedLogShape` ordinal `ord`.
+///
+/// Out-of-range ordinals return `PILLAR_Y`'s mask (`N|S|E|W = 60`).
+@budget(max_heap_allocs: 0)
+pub fn shape_open_sides(ord: u8) -> u8 {
+    let table: [u8; 56] = [
+        60u8, // 0: pillar (N|S|E|W)
+        54u8, // 1: corner_nweu (N|E|W|U)
+        53u8, // 2: corner_nwed (N|E|W|D)
+        30u8, // 3: corner_nswu (N|S|W|U)
+        29u8, // 4: corner_nswd (N|S|W|D)
+        23u8, // 5: corner_nwud (N|W|U|D)
+        58u8, // 6: corner_sweu (S|E|W|U)
+        57u8, // 7: corner_swed (S|E|W|D)
+        51u8, // 8: pillar_z (E|W|U|D)
+        27u8, // 9: corner_swud (S|W|U|D)
+        46u8, // 10: corner_nseu (N|S|E|U)
+        45u8, // 11: corner_nsed (N|S|E|D)
+        39u8, // 12: corner_neud (N|E|U|D)
+        15u8, // 13: pillar_x (N|S|U|D)
+        43u8, // 14: corner_seud (S|E|U|D)
+        52u8, // 15: end_n (N|E|W)
+        28u8, // 16: end_w (N|S|W)
+        22u8, // 17: corner_nwu (N|W|U)
+        21u8, // 18: corner_nwd (N|W|D)
+        56u8, // 19: end_s (S|E|W)
+        50u8, // 20: corner_weu (E|W|U)
+        49u8, // 21: corner_wed (E|W|D)
+        26u8, // 22: corner_swu (S|W|U)
+        25u8, // 23: corner_swd (S|W|D)
+        19u8, // 24: corner_wud (W|U|D)
+        44u8, // 25: end_e (N|S|E)
+        38u8, // 26: corner_neu (N|E|U)
+        37u8, // 27: corner_ned (N|E|D)
+        14u8, // 28: end_u (N|S|U)
+        13u8, // 29: end_d (N|S|D)
+        7u8,  // 30: corner_nud (N|U|D)
+        42u8, // 31: corner_seu (S|E|U)
+        41u8, // 32: corner_sed (S|E|D)
+        35u8, // 33: corner_eud (E|U|D)
+        11u8, // 34: corner_sud (S|U|D)
+        20u8, // 35: corner_nw (N|W)
+        48u8, // 36: slab_yz (E|W)
+        24u8, // 37: corner_sw (S|W)
+        18u8, // 38: corner_wu (W|U)
+        17u8, // 39: corner_wd (W|D)
+        36u8, // 40: corner_ne (N|E)
+        12u8, // 41: slab_xy (N|S)
+        6u8,  // 42: corner_nu (N|U)
+        5u8,  // 43: corner_nd (N|D)
+        40u8, // 44: corner_se (S|E)
+        34u8, // 45: corner_eu (E|U)
+        33u8, // 46: corner_ed (E|D)
+        10u8, // 47: corner_su (S|U)
+        9u8,  // 48: corner_sd (S|D)
+        3u8,  // 49: slab_xz (U|D)
+        16u8, // 50: side_w (W)
+        4u8,  // 51: side_n (N)
+        32u8, // 52: side_e (E)
+        8u8,  // 53: side_s (S)
+        2u8,  // 54: side_u (U)
+        1u8,  // 55: side_d (D)
+    ]
+    if ord < SHAPE_COUNT { table[ord.to_u64()] } else { 60u8 }
+}
+
+/// Maps any 6-bit `openSides` mask (`0..=63`) to its exact upstream `ChoppedLogShape` ordinal.
+@budget(max_heap_allocs: 0)
+pub fn shape_for_open_sides(raw_mask: u8) -> u8 {
+    let m: u8 = raw_mask & DIR_ALL
+    // Exact 8 fallback entries from upstream `ChoppedLogShape` static initializer:
+    // 0 -> PILLAR_Y, 63 -> PILLAR_Y, 62 (no D) -> PILLAR_Y, 61 (no U) -> PILLAR_Y,
+    // 55 (no S) -> PILLAR_Z, 59 (no N) -> PILLAR_Z, 31 (no E) -> PILLAR_X, 47 (no W) -> PILLAR_X.
+    let map: [u8; 64] = [
+        0u8,  55u8, 54u8, 49u8, 51u8, 43u8, 42u8, 30u8, // 0..7
+        53u8, 48u8, 47u8, 34u8, 41u8, 29u8, 28u8, 13u8, // 8..15
+        50u8, 39u8, 38u8, 24u8, 35u8, 18u8, 17u8, 5u8,  // 16..23
+        37u8, 23u8, 22u8, 9u8,  16u8, 4u8,  3u8,  13u8, // 24..31
+        52u8, 46u8, 45u8, 33u8, 40u8, 27u8, 26u8, 12u8, // 32..39
+        44u8, 32u8, 31u8, 14u8, 25u8, 11u8, 10u8, 13u8, // 40..47
+        36u8, 21u8, 20u8, 8u8,  15u8, 2u8,  1u8,  8u8,  // 48..55
+        19u8, 7u8,  6u8,  8u8,  0u8,  0u8,  0u8,  0u8,  // 56..63
+    ]
+    map[m.to_u64()]
+}
+
+/// Returns `true` when direction bit `dir_bit` (`DIR_*`) is open for shape `ord`.
+@budget(max_heap_allocs: 0)
+pub fn shape_is_side_open(ord: u8, dir_bit: u8) -> bool {
+    (shape_open_sides(ord) & dir_bit) != 0u8
+}
+
+/// Returns the exact upstream serialized name for `ChoppedLogShape` ordinal `ord`.
+@budget(max_heap_allocs: 0)
+pub fn shape_name(ord: u8) -> str {
+    match ord {
+        0u8 => "pillar",
+        1u8 => "corner_nweu",
+        2u8 => "corner_nwed",
+        3u8 => "corner_nswu",
+        4u8 => "corner_nswd",
+        5u8 => "corner_nwud",
+        6u8 => "corner_sweu",
+        7u8 => "corner_swed",
+        8u8 => "pillar_z",
+        9u8 => "corner_swud",
+        10u8 => "corner_nseu",
+        11u8 => "corner_nsed",
+        12u8 => "corner_neud",
+        13u8 => "pillar_x",
+        14u8 => "corner_seud",
+        15u8 => "end_n",
+        16u8 => "end_w",
+        17u8 => "corner_nwu",
+        18u8 => "corner_nwd",
+        19u8 => "end_s",
+        20u8 => "corner_weu",
+        21u8 => "corner_wed",
+        22u8 => "corner_swu",
+        23u8 => "corner_swd",
+        24u8 => "corner_wud",
+        25u8 => "end_e",
+        26u8 => "corner_neu",
+        27u8 => "corner_ned",
+        28u8 => "end_u",
+        29u8 => "end_d",
+        30u8 => "corner_nud",
+        31u8 => "corner_seu",
+        32u8 => "corner_sed",
+        33u8 => "corner_eud",
+        34u8 => "corner_sud",
+        35u8 => "corner_nw",
+        36u8 => "slab_yz",
+        37u8 => "corner_sw",
+        38u8 => "corner_wu",
+        39u8 => "corner_wd",
+        40u8 => "corner_ne",
+        41u8 => "slab_xy",
+        42u8 => "corner_nu",
+        43u8 => "corner_nd",
+        44u8 => "corner_se",
+        45u8 => "corner_eu",
+        46u8 => "corner_ed",
+        47u8 => "corner_su",
+        48u8 => "corner_sd",
+        49u8 => "slab_xz",
+        50u8 => "side_w",
+        51u8 => "side_n",
+        52u8 => "side_e",
+        53u8 => "side_s",
+        54u8 => "side_u",
+        55u8 => "side_d",
+        _ => "pillar",
+    }
+}
+
+/// Comma-separated list of all 56 `ChoppedLogShape` names in exact ordinal order for `TBL_STATE_PROP`.
+pub const SHAPE_ENUM_VALUES_CSV: str = "pillar,corner_nweu,corner_nwed,corner_nswu,corner_nswd,corner_nwud,corner_sweu,corner_swed,pillar_z,corner_swud,corner_nseu,corner_nsed,corner_neud,pillar_x,corner_seud,end_n,end_w,corner_nwu,corner_nwd,end_s,corner_weu,corner_wed,corner_swu,corner_swd,corner_wud,end_e,corner_neu,corner_ned,end_u,end_d,corner_nud,corner_seu,corner_sed,corner_eud,corner_sud,corner_nw,slab_yz,corner_sw,corner_wu,corner_wd,corner_ne,slab_xy,corner_nu,corner_nd,corner_se,corner_eu,corner_ed,corner_su,corner_sd,slab_xz,side_w,side_n,side_e,side_s,side_u,side_d"
+
+/// Computes `max(unchopped_radius - chops, 1)` matching upstream `ChoppedLogBlock.MyEntity.getRadius`.
+@budget(max_heap_allocs: 0)
+pub fn compute_radius(unchopped_radius: u8, chops: u8) -> u8 {
+    let base: u8 = if unchopped_radius < SHAPE_MIN_RADIUS {
+        SHAPE_MIN_RADIUS
+    } else if unchopped_radius > SHAPE_MAX_RADIUS {
+        SHAPE_MAX_RADIUS
+    } else {
+        unchopped_radius
+    }
+    if chops >= base {
+        SHAPE_MIN_RADIUS
+    } else {
+        base - chops
+    }
+}
+
+/// Maps a visual radius (`1..=8`) to the `chops` blockstate property (`1..=7`).
+@budget(max_heap_allocs: 0)
+pub fn visual_chops_for_radius(radius: u8) -> u8 {
+    let r: u8 = if radius < SHAPE_MIN_RADIUS {
+        SHAPE_MIN_RADIUS
+    } else if radius >= SHAPE_MAX_RADIUS {
+        SHAPE_MAX_RADIUS - 1u8
+    } else {
+        radius
+    }
+    SHAPE_MAX_RADIUS - r
+}
+
+/// Computes the exact pixel-space AABB (`0..=16`) matching upstream `ChoppedLogShape.getBoundingBox(radius)`.
+@budget(max_heap_allocs: 0)
+pub fn shape_bounding_box(ord: u8, raw_radius: u8) -> PixelBox {
+    if raw_radius >= SHAPE_MAX_RADIUS {
+        return PixelBox { min_x: 0u8, min_y: 0u8, min_z: 0u8, max_x: 16u8, max_y: 16u8, max_z: 16u8 }
+    }
+    let radius: i32 = if raw_radius < SHAPE_MIN_RADIUS { 1i32 } else { raw_radius.to_i32() }
+    let mask: u8 = shape_open_sides(ord)
+    let down: bool = (mask & DIR_DOWN) != 0u8
+    let up: bool = (mask & DIR_UP) != 0u8
+    let north: bool = (mask & DIR_NORTH) != 0u8
+    let south: bool = (mask & DIR_SOUTH) != 0u8
+    let west: bool = (mask & DIR_WEST) != 0u8
+    let east: bool = (mask & DIR_EAST) != 0u8
+
+    let chops: i32 = 8i32 - radius
+    let xc: i32 = 8i32 + (if west { chops } else { 0i32 }) - (if east { chops } else { 0i32 })
+    let yc: i32 = 8i32 + (if down { chops } else { 0i32 }) - (if up { chops } else { 0i32 })
+    let zc: i32 = 8i32 + (if north { chops } else { 0i32 }) - (if south { chops } else { 0i32 })
+    let xr: i32 = if west || east { radius } else { 8i32 }
+    let yr: i32 = if down || up { radius } else { 8i32 }
+    let zr: i32 = if north || south { radius } else { 8i32 }
+
+    PixelBox {
+        min_x: (xc - xr).to_u8()
+        min_y: (yc - yr).to_u8()
+        min_z: (zc - zr).to_u8()
+        max_x: (xc + xr).to_u8()
+        max_y: (yc + yr).to_u8()
+        max_z: (zc + zr).to_u8()
+    }
+}
+
+/// Computes the `MSH2` `state_key` matching `MarrowBlock.stateKeyFor` for `treechop:chopped_log`.
+///
+/// `STATE_WATERLOGGED` is excluded by `MarrowBlock.stateKeyFor`. Linked `MBSP` properties are
+/// `[chops (3 bits, min=1), shape (6 bits, 0..55)]`, so `key = (chops - 1) | (shape << 3)` (`0..=446`).
+@budget(max_heap_allocs: 0)
+pub fn shape_state_key(chops: u8, shape_ord: u8) -> u16 {
+    let c: u8 = if chops < CHOPS_PROP_MIN {
+        CHOPS_PROP_MIN
+    } else if chops > CHOPS_PROP_MAX {
+        CHOPS_PROP_MAX
+    } else {
+        chops
+    }
+    let s: u8 = if shape_ord < SHAPE_COUNT { shape_ord } else { SHAPE_PILLAR_Y }
+    let c_idx: u16 = (c - 1u8).to_u16() & 7u16
+    let s_idx: u16 = s.to_u16() & 63u16
+    c_idx | (s_idx << 3u16)
+}
+
+/// Formats the canonical sorted `Mc264BlockFacts` state string for `treechop:chopped_log`.
+///
+/// Properties are sorted alphabetically: `chops`, `shape`, `waterlogged`.
+pub fn format_chopped_log_state_name(chops: u8, shape_ord: u8, waterlogged: bool) -> str {
+    let c: u8 = if chops < CHOPS_PROP_MIN {
+        CHOPS_PROP_MIN
+    } else if chops > CHOPS_PROP_MAX {
+        CHOPS_PROP_MAX
+    } else {
+        chops
+    }
+    let sn: str = shape_name(shape_ord)
+    let wl: str = if waterlogged { "true" } else { "false" }
+    "treechop:chopped_log[chops=$c,shape=$sn,waterlogged=$wl]"
+}
