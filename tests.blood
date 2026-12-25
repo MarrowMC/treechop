@@ -63,7 +63,8 @@ priv fn mk_cls(flags: u16, dist: u8, prop_chops: u8) -> BlockClass {
         prop_chops
         waterlogged: false
         has_all_pipe_faces: false
-        pad: 0u16
+        full_cube: true
+        zero_hardness: false
         base_hash: 1u64
     }
 }
@@ -259,6 +260,15 @@ test "content_pack_mcnt_msh2_mbsp_roundtrip" {
     assert (bd.flags & content.BLK_OPAQUE) == 0u32
     assert bd.state_bits == content.STATE_WATERLOGGED
     assert bd.map_color == CHOPPED_LOG_MAP_COLOR
+    assert content.find_block_sound(sl, bh) == .Some(content.BlockSound.Wood)
+    let .Some(bex) = content.find_block_extras_by_hash(sl, bh) else {
+        assert false
+        return
+    }
+    assert (bex.flags & content.MBLX_IGNITED_BY_LAVA) != 0u32
+    assert (bex.flags & content.MBLX_INSTRUMENT_BASS) != 0u32
+    assert bex.push_reaction == content.PUSH_IMMOVEABLE
+    assert bex.fire_ignite == 5u16 && bex.fire_burn == 5u16
 
     // Verify `MSH2` contains (392 + 1 default) * 3 channels = 1179 entries and exact boxes.
     let msh2: [u8] = content.mcnt_msh2_slice(sl)

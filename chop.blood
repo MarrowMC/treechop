@@ -334,6 +334,7 @@ pub fn make_log_fell_op(
         expected_state_id: cur_state_id
         loot_state_id
         replace_state_id: replace_id
+        actor_player_id: player_id
         credit_player_id: cpid
         credit_tool: ctool
         drop_loot
@@ -361,6 +362,7 @@ pub fn make_leaf_fell_op(
             expected_state_id: cur_state_id
             loot_state_id: cur_state_id
             replace_state_id: 0u32
+            actor_player_id: player_id
             credit_player_id: 0u32
             credit_tool: false
             drop_loot: false
@@ -375,6 +377,7 @@ pub fn make_leaf_fell_op(
             expected_state_id: cur_state_id
             loot_state_id: cur_state_id
             replace_state_id: replace_id
+            actor_player_id: player_id
             credit_player_id: player_id
             credit_tool: false
             drop_loot: true
@@ -388,6 +391,7 @@ pub fn make_leaf_fell_op(
             expected_state_id: cur_state_id
             loot_state_id: cur_state_id
             replace_state_id: replace_id
+            actor_player_id: player_id
             credit_player_id: 0u32
             credit_tool: false
             drop_loot: true
@@ -401,6 +405,7 @@ pub fn make_leaf_fell_op(
         expected_state_id: cur_state_id
         loot_state_id: cur_state_id
         replace_state_id: replace_id
+        actor_player_id: player_id
         credit_player_id: cpid
         credit_tool: ctool
         drop_loot: true
@@ -418,9 +423,6 @@ pub enum ChopOutcomeKind {
     Chopped
     /// Tree reached its chop threshold and was felled.
     Felled
-    /// Tree would require rolling real vanilla loot tables (`TC-GAP-02`), so live execution failed closed
-    /// without voiding blocks or fabricating drops.
-    BlockedOnCoreLoot
 }
 
 /// Probe-friendly summary of a detected tree (mirrors upstream `WailaUtil` for future `TheOneProbe` interop).

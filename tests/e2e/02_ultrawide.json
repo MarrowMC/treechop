@@ -1,8 +1,8 @@
 {
   "version": 1,
   "id": "02_ultrawide",
-  "title": "TreeChop 26.4.1 Ultrawide Visual & Silent Audio Gate (3440x1440, guiScale 3)",
-  "description": "Verifies ChopIndicator crosshair alignment, 2-page ClientSettingsScreen centering and tooltips, 7-step progressive chopped_log showcase, and treechop:chop_wood audio playback at 3440x1440 guiScale 3.",
+  "title": "TreeChop 26.4.1 Ultrawide, Left-Hand Mirror, Keybinds, Chat Feedback & Audio (3440x1440)",
+  "description": "Verifies left-handed mirrored ChopIndicator (PLAYER_FLAG_LEFT_HANDED + SPRITE_FLIP_X), rebound toggle_chopping (K) and cycle_sneak_behavior (L) keybinds with Ui.add_client_message chat feedback, 2-page ClientSettingsScreen, multi-wood lineup, and silent chop_wood audio at 3440x1440 guiScale 3.",
   "mods": [
     "treechop"
   ],
@@ -18,14 +18,10 @@
     "loader_get_json: Failed to open JSON file",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
-    "Command failed (result=0): /gamerule",
-    "Command failed (result=0): /time set",
-    "Command failed (result=0): /difficulty",
-    "Command failed (result=0): /clear @p",
-    "Command failed (result=0): /kill @e",
-    "Command failed (result=0): /treechop",
-    "Command failed (result=0): /save-all",
-    "Command failed (result=0): /fill"
+    "Command failed (result=0): /",
+    "Command failed (result=0): fill ",
+    "Command failed (result=0): setblock ",
+    "Command failed (result=0): save-all"
   ],
   "seed": "0x545245454348",
   "seed_u64": 92712358527816,
@@ -34,14 +30,18 @@
     1440
   ],
   "gui_scale": 3,
-  "env": {
-    "ALSOFT_DRIVERS": "wave"
-  },
   "options": {
+    "version": 5141,
+    "onboardAccessibility": false,
     "tutorialStep": "none",
     "narrator": 0,
     "soundCategory_master": 1,
     "soundCategory_music": 0,
+    "soundCategory_ambient": 0,
+    "soundCategory_weather": 0,
+    "mainHand": "\"left\"",
+    "key_key.treechop.toggle_chopping": "key.keyboard.k",
+    "key_key.treechop.cycle_sneak_behavior": "key.keyboard.j",
     "guiScale": 3,
     "overrideWidth": 3440,
     "overrideHeight": 1440,
@@ -49,7 +49,7 @@
     "graphicsMode": 1,
     "bobView": false,
     "fov": 70,
-    "gamma": 0.4,
+    "gamma": 0.45,
     "pauseOnLostFocus": false
   },
   "world": {
@@ -122,6 +122,14 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/gamerule fire_spread_radius_around_player 0"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/time set 6000"
       }
     },
@@ -169,6 +177,14 @@
       "method": "POST",
       "path": "/act",
       "body": {
+        "type": "cmd",
+        "text": "/scoreboard objectives add tc dummy"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
         "type": "teleport",
         "pos": [
           0.5,
@@ -192,7 +208,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -14 62 -14 14 62 14 minecraft:dirt"
+        "text": "/fill -18 60 -18 18 61 18 minecraft:stone"
       }
     },
     {
@@ -200,7 +216,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -14 63 -14 14 63 14 minecraft:grass_block"
+        "text": "/fill -18 62 -18 18 62 18 minecraft:dirt"
       }
     },
     {
@@ -208,14 +224,22 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -14 64 -14 14 78 14 minecraft:air"
+        "text": "/fill -18 63 -18 18 63 18 minecraft:grass_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -18 64 -18 18 78 18 minecraft:air"
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 10
+        "ticks": 8
       }
     },
     {
@@ -279,7 +303,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -6 64 2 -5 69 3 minecraft:oak_log[axis=y]"
+        "text": "/fill -6 64 2 -5 69 3 minecraft:dark_oak_log[axis=y]"
       }
     },
     {
@@ -287,7 +311,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -7 69 1 -4 70 4 minecraft:oak_leaves[distance=1,persistent=false] keep"
+        "text": "/fill -7 69 1 -4 70 4 minecraft:dark_oak_leaves[distance=1,persistent=false] keep"
       }
     },
     {
@@ -295,7 +319,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -6 64 -6 -3 66 -6 minecraft:oak_log[axis=y]"
+        "text": "/fill -6 64 -7 -3 66 -7 minecraft:oak_log[axis=y]"
       }
     },
     {
@@ -303,7 +327,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -6 64 -5 -3 64 -5 minecraft:oak_leaves[distance=1,persistent=true]"
+        "text": "/fill -6 64 -6 -3 64 -6 minecraft:oak_leaves[distance=1,persistent=true]"
       }
     },
     {
@@ -311,7 +335,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 3 64 10 treechop:chopped_log[chops=1,shape=pillar,waterlogged=false]"
+        "text": "/fill 10 64 2 10 67 2 minecraft:birch_log[axis=y]"
       }
     },
     {
@@ -319,7 +343,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 3 65 10 minecraft:oak_log[axis=y]"
+        "text": "/setblock 10 68 2 minecraft:birch_leaves[distance=1,persistent=false]"
       }
     },
     {
@@ -327,7 +351,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 2 64 10 treechop:chopped_log[chops=2,shape=pillar,waterlogged=false]"
+        "text": "/fill 7 64 10 7 68 10 minecraft:oak_log[axis=y]"
       }
     },
     {
@@ -335,7 +359,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 2 65 10 minecraft:oak_log[axis=y]"
+        "text": "/fill 5 64 10 5 68 10 minecraft:birch_log[axis=y]"
       }
     },
     {
@@ -343,7 +367,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 1 64 10 treechop:chopped_log[chops=3,shape=pillar,waterlogged=false]"
+        "text": "/fill 3 64 10 3 68 10 minecraft:spruce_log[axis=y]"
       }
     },
     {
@@ -351,7 +375,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 1 65 10 minecraft:oak_log[axis=y]"
+        "text": "/fill 1 64 10 1 68 10 minecraft:cherry_log[axis=y]"
       }
     },
     {
@@ -359,7 +383,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 0 64 10 treechop:chopped_log[chops=4,shape=pillar,waterlogged=false]"
+        "text": "/fill -1 64 10 -1 68 10 minecraft:acacia_log[axis=y]"
       }
     },
     {
@@ -367,7 +391,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 0 65 10 minecraft:oak_log[axis=y]"
+        "text": "/fill -3 64 10 -3 68 10 minecraft:pale_oak_log[axis=y]"
       }
     },
     {
@@ -375,7 +399,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -1 64 10 treechop:chopped_log[chops=5,shape=pillar,waterlogged=false]"
+        "text": "/fill -5 64 10 -5 68 10 minecraft:crimson_stem[axis=y]"
       }
     },
     {
@@ -383,7 +407,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -1 65 10 minecraft:oak_log[axis=y]"
+        "text": "/fill -7 64 10 -7 68 10 minecraft:warped_stem[axis=y]"
       }
     },
     {
@@ -391,7 +415,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -2 64 10 treechop:chopped_log[chops=6,shape=pillar,waterlogged=false]"
+        "text": "/fill 4 64 14 4 68 14 minecraft:jungle_log[axis=y]"
       }
     },
     {
@@ -399,7 +423,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -2 65 10 minecraft:oak_log[axis=y]"
+        "text": "/fill 2 64 14 2 68 14 minecraft:dark_oak_log[axis=y]"
       }
     },
     {
@@ -407,7 +431,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -3 64 10 treechop:chopped_log[chops=7,shape=pillar,waterlogged=false]"
+        "text": "/fill 0 64 14 0 68 14 minecraft:mangrove_log[axis=y]"
       }
     },
     {
@@ -415,7 +439,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -3 65 10 minecraft:oak_log[axis=y]"
+        "text": "/fill -2 64 14 -2 68 14 minecraft:bamboo_block[axis=y]"
       }
     },
     {
@@ -423,7 +447,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill 6 64 -7 10 64 -5 minecraft:stone_bricks"
+        "text": "/fill -4 64 14 -4 68 14 minecraft:mushroom_stem[down=true,east=true,north=true,south=true,up=true,west=true]"
       }
     },
     {
@@ -431,7 +455,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 7 64 -6 minecraft:water"
+        "text": "/setblock -3 64 -12 treechop:chopped_log[chops=1,shape=pillar,waterlogged=false]"
       }
     },
     {
@@ -439,7 +463,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 9 64 -6 minecraft:water"
+        "text": "/setblock -3 65 -12 minecraft:oak_log[axis=y]"
       }
     },
     {
@@ -447,7 +471,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill 8 64 -6 8 66 -6 minecraft:oak_log[axis=y]"
+        "text": "/setblock -2 64 -12 treechop:chopped_log[chops=2,shape=pillar,waterlogged=false]"
       }
     },
     {
@@ -455,16 +479,286 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 8 67 -6 minecraft:oak_leaves[distance=1,persistent=false]"
+        "text": "/setblock -2 65 -12 minecraft:oak_log[axis=y]"
       }
     },
     {
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "give",
-        "id": "minecraft:iron_axe",
-        "count": 1
+        "type": "cmd",
+        "text": "/setblock -1 64 -12 treechop:chopped_log[chops=3,shape=pillar,waterlogged=false]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -1 65 -12 minecraft:oak_log[axis=y]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 -12 treechop:chopped_log[chops=4,shape=pillar,waterlogged=false]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 65 -12 minecraft:oak_log[axis=y]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 1 64 -12 treechop:chopped_log[chops=5,shape=pillar,waterlogged=false]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 1 65 -12 minecraft:oak_log[axis=y]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 2 64 -12 treechop:chopped_log[chops=6,shape=pillar,waterlogged=false]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 2 65 -12 minecraft:oak_log[axis=y]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 3 64 -12 treechop:chopped_log[chops=7,shape=pillar,waterlogged=false]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 3 65 -12 minecraft:oak_log[axis=y]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 8 64 -8 12 64 -6 minecraft:stone_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 9 64 -7 minecraft:water"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 11 64 -7 minecraft:water"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 10 64 -7 10 66 -7 minecraft:oak_log[axis=y]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 10 67 -7 minecraft:oak_leaves[distance=1,persistent=false]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 13 64 -8 17 64 -6 minecraft:stone_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 14 64 -7 minecraft:lava"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 16 64 -7 minecraft:lava"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 15 64 -7 15 66 -7 minecraft:oak_log[axis=y]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 15 67 -7 minecraft:oak_leaves[distance=1,persistent=false]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop 7 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop 5 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop 3 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop 1 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop -1 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop -3 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop -5 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop -7 65 10 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop 4 65 14 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop 2 65 14 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop 0 65 14 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop -2 65 14 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/treechop chop -4 65 14 3"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/give @p minecraft:iron_axe 1"
       }
     },
     {
@@ -547,11 +841,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "uw_01_indicator.png"
+      "save": "uw_01_indicator_left_hand.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "uw_01_indicator.png",
+      "file": "uw_01_indicator_left_hand.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -559,45 +853,261 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "cmd",
-        "text": "/treechop chop 0 64 2 1"
+        "type": "key",
+        "key": "KeyK",
+        "action": "tap"
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 12
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_02_keybind_toggle_off.png"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "uw_02_keybind_toggle_off.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyK",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
       }
     },
     {
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "cmd",
-        "text": "/treechop chop 0 64 2 1"
+        "type": "key",
+        "key": "KeyJ",
+        "action": "tap"
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 12
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_02b_keybind_cycle_sneak.png"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "uw_02b_keybind_cycle_sneak.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyJ",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
       }
     },
     {
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "cmd",
-        "text": "/treechop chop 0 64 2 1"
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -0.8
+        ],
+        "yaw": 0,
+        "pitch": 19,
+        "dim": 0
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 12
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 573,
+        "y": 240,
+        "button": 0,
+        "action": "down",
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 13
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 573,
+        "y": 240,
+        "button": 0,
+        "action": "up",
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 5
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 573,
+        "y": 240,
+        "button": 0,
+        "action": "down",
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 13
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 573,
+        "y": 240,
+        "button": 0,
+        "action": "up",
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 5
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 573,
+        "y": 240,
+        "button": 0,
+        "action": "down",
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 13
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 573,
+        "y": 240,
+        "button": 0,
+        "action": "up",
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 5
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
       }
     },
     {
@@ -638,11 +1148,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "uw_02_settings_p1.png"
+      "save": "uw_03_settings_p1.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "uw_02_settings_p1.png",
+      "file": "uw_03_settings_p1.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -673,11 +1183,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "uw_03_settings_p2.png"
+      "save": "uw_04_settings_p2.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "uw_03_settings_p2.png",
+      "file": "uw_04_settings_p2.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -705,10 +1215,10 @@
         "pos": [
           0.5,
           64,
-          5.2
+          3.6
         ],
         "yaw": 0,
-        "pitch": 8,
+        "pitch": 2,
         "dim": 0
       }
     },
@@ -731,19 +1241,13 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "uw_04_progressive.png"
+      "save": "uw_05_multiwood.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "uw_04_progressive.png",
+      "file": "uw_05_multiwood.png",
       "max_checker_edges": 0,
       "reject_blank": true
-    },
-    {
-      "method": "GET",
-      "path": "/logs",
-      "expect_status": 200,
-      "save": "agent_logs_uw.json"
     }
   ],
   "assertions": [

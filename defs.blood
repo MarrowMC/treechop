@@ -11,8 +11,9 @@ namespace treechop
 // - `treechop:chop_wood` sound event (subtitle `treechop.subtitles.block_chopped`)
 // - 3 `TBL_KEYBIND` entries (`toggle_chopping`, `cycle_sneak_behavior`, `open_settings_overlay`)
 //
-// Note: `BlockSound.Wood` (`SoundType.WOOD`) was merged in Marrow PR #495 after snapshot `8a9777f1`
-// and will be attached via `set_block_sound` on the next runtime snapshot (`TC-GAP-05`).
+// - `BlockSound.Wood` (`SoundType.WOOD`) and `MBLX` extras (`ignitedByLava`,
+//   `NoteBlockInstrument.BASS`, `propagatesSkylightDown`, `PUSH_IMMOVEABLE`,
+//   vanilla log `FireBlock` 5/5 flammability, and fallback pick-block `minecraft:oak_log`).
 
 /// `treechop:chopped_log` hardness matching upstream `strength(2.0F)`.
 pub const CHOPPED_LOG_HARDNESS: f32 = 2.0f32
@@ -140,6 +141,16 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         max_z: def_pb.max_z
     }
     pack.add_block_with_shape(MOD_ID, BLOCK_CHOPPED_LOG_PATH, make_chopped_log_def(), def_bounds)
+    let _: bool = pack.set_block_sound(MOD_ID, BLOCK_CHOPPED_LOG_PATH, content.BlockSound.Wood)
+    let extras: content.BlockExtras = content.BlockExtras {
+        flags: content.MBLX_IGNITED_BY_LAVA | content.MBLX_INSTRUMENT_BASS | content.MBLX_PROPAGATES_SKYLIGHT
+        push_reaction: content.PUSH_IMMOVEABLE
+        fire_ignite: 5u16
+        fire_burn: 5u16
+        clone_item_hash: content.id_hash("minecraft", "oak_log")
+        ..content.block_extras_default()
+    }
+    let _: bool = pack.set_block_extras(MOD_ID, BLOCK_CHOPPED_LOG_PATH, extras)
 
     let prop_hashes: [u64; 2] = [
         content.id_hash(MOD_ID, "chops"),

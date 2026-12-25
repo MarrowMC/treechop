@@ -68,8 +68,10 @@ pub struct BlockClass {
     pub waterlogged: bool
     /// True when the block is a `PipeBlock` with all 6 directional booleans.
     pub has_all_pipe_faces: bool
-    /// Reserved padding for alignment.
-    pub pad: u16
+    /// True when `BlockFacts.flags` has `BLOCK_FULL_CUBE`.
+    pub full_cube: bool
+    /// True when `BlockFacts.hardness == 0.0` (0-hardness blocks do not wear tools in `mineBlock`).
+    pub zero_hardness: bool
     /// `xxh64` of the base `ns:path` block ID.
     pub base_hash: u64
 }
@@ -83,7 +85,8 @@ pub fn block_class_air() -> BlockClass {
         prop_chops: 0u8
         waterlogged: false
         has_all_pipe_faces: false
-        pad: 0u16
+        full_cube: false
+        zero_hardness: true
         base_hash: 0u64
     }
 }
@@ -97,7 +100,8 @@ pub fn block_class_other(base_hash: u64) -> BlockClass {
         prop_chops: 0u8
         waterlogged: false
         has_all_pipe_faces: false
-        pad: 0u16
+        full_cube: false
+        zero_hardness: false
         base_hash
     }
 }
@@ -372,7 +376,9 @@ pub struct PendingFellOp {
     pub loot_state_id: u32
     /// Replacement `state_id` (`0` for air, or `minecraft:water[level=0]` when waterlogged).
     pub replace_state_id: u32
-    /// Credited player entity ID (`0` for none).
+    /// Acting player entity ID used for `player_may_interact` checks (`0` for console/non-player).
+    pub actor_player_id: u32
+    /// Credited player entity ID for loot tables (`0` for none).
     pub credit_player_id: u32
     /// True when the player's main-hand tool should be credited for loot.
     pub credit_tool: bool
@@ -431,6 +437,16 @@ pub fn FellQueue.push(mut q: FellQueue, op: PendingFellOp) -> bool {
     }
     q.items.push(op)
     true
+}
+
+/// Peeks the next queued op without removing it (used for `CmdRing` backpressure).
+@budget(max_heap_allocs: 0)
+pub fn FellQueue.peek(q: FellQueue) -> Option<PendingFellOp> {
+    if q.head >= q.items.len() {
+        .None
+    } else {
+        .Some(q.items[q.head])
+    }
 }
 
 /// Pops the next queued op, or `.None` when empty.
@@ -534,7 +550,8 @@ pub fn classify_state_name(
             prop_chops: if parsed.has_chops { parsed.chops } else { 1u8 }
             waterlogged: parsed.waterlogged
             has_all_pipe_faces: false
-            pad: 0u16
+            full_cube: false
+            zero_hardness: false
             base_hash: bh
         }
     }
@@ -588,7 +605,8 @@ pub fn classify_state_name(
         prop_chops: 0u8
         waterlogged: parsed.waterlogged
         has_all_pipe_faces: parsed.has_all_pipe_faces
-        pad: 0u16
+        full_cube: (facts_flags & marrow.BLOCK_FULL_CUBE) != 0u32
+        zero_hardness: false
         base_hash: bh
     }
 }
@@ -623,6 +641,9 @@ pub fn cache_classify_state(
     let got: u32 = marrow.WorldRead.block_facts(states_in, mut facts_out)
     let fflags: u32 = if got > 0u32 { facts_out[0u64].flags } else { 0u32 }
     let bc: BlockClass = classify_state_name(cfg, name, fflags)
+    if got > 0u32 && facts_out[0u64].hardness == 0.0f32 {
+        bc.zero_hardness = true
+    }
     if cache.by_state.len() >= BLOCK_CLASS_CACHE_CAP {
         cache.by_state.clear()
     }

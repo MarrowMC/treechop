@@ -1,7 +1,8 @@
 namespace treechop
 
-// Marrow SDK v3 lifecycle, gameplay, networking, command, input, and UI hooks
-// for `treechop` (unofficial Marrow port of HT's TreeChop `0.19.4`).
+// Marrow SDK v3 lifecycle, gameplay, networking, command, input, HUD-phase,
+// screen-lifecycle, client-prediction, and dynamic-material hooks for `treechop`
+// (unofficial Marrow port of HT's TreeChop `0.19.4`).
 //
 // Runtime state is heap-allocated behind an 8-byte `std.Box<LiveState>` inside
 // `marrow.StateLease<StateAnchor>` so hook stack frames stay tiny on the
@@ -39,22 +40,40 @@ pub struct LiveState {
     pub chop_cache: ChopCountCache
     /// Server-authoritative world store (chopped logs + per-player `SyncedChopData`).
     pub store: TreeChopStore
+    /// True when loaded `store.logs` still need `WorldWrite.set_block_imitate` re-applied.
+    pub server_imitate_dirty: bool
     /// Client-mirrored chopped log records populated via `ServerUpdateChopsPacket`.
     pub client_logs: Map<PosKey, ChoppedLogRecord>
+    /// Client-side signature of the last `Gpu.set_block_materials` applied per position.
+    pub client_applied_materials: Map<PosKey, u64>
+    /// True when `client_logs` or neighbor blocks changed and materials should be re-synced.
+    pub client_materials_dirty: bool
+    /// True once the client has observed an active world dimension for `set_block_materials`.
+    pub client_has_dim: bool
+    /// Last active client dimension ID.
+    pub client_materials_dim: i32
+    /// Last observed `WorldRead.appearance_epoch()` (resource-pack reload invalidation).
+    pub client_appearance_epoch: u64
+    /// Client tick counter for periodic unloaded-chunk material retry.
+    pub client_tick_count: u64
     /// Client-side active `ChopSettings` (synced with server).
     pub client_settings: ChopSettings
     /// Client-side server `Permissions` (synced via `ServerPermissionsPacket`).
     pub client_permissions: Permissions
     /// True once the client has sent its `FirstTimeSync` packet for the current connection.
     pub client_sent_initial_sync: bool
-    /// True once the client has received `ServerPermissionsPacket` (or loaded local singleplayer).
+    /// True once the client has received `ServerPermissionsPacket`.
     pub client_has_permissions: bool
+    /// Per-field count of in-flight `ClientSettingsScreen` clicks (suppresses delayed `.Accept` chat echo after unpausing).
+    pub pending_gui_confirms: [u8; 4]
     /// Client-side single-block tree detection cache (for `ChopIndicator`).
     pub tree_cache: ClientTreeCache
     /// Monotonic invalidation epoch for `tree_cache`.
     pub client_cache_epoch: u64
     /// Last observed `WorldRead.block_changes` sequence number on the client.
     pub last_block_change_seq: u64
+    /// Last observed `Data.data_revision()` for `/reload` tag cache invalidation.
+    pub last_data_revision: u64
     /// Session-only client UI state (never persisted).
     pub ui: ClientUiState
     /// Cached `state_id -> BlockClass` and item-registry filter cache.
@@ -71,18 +90,18 @@ pub struct LiveState {
     pub rng: u64
     /// True when `store` has unsaved mutations.
     pub dirty: bool
-    /// True once the one-time `TC-GAP-02` fail-closed loot warning has been logged.
-    pub warned_core_loot: bool
     /// Last `ChopOutcomeKind` (for diagnostics and `SimHost` tests).
     pub last_outcome: ChopOutcomeKind
-    /// Last formatted client feedback message (awaiting `Ui.add_client_message` in `TC-GAP-10` / PR #499).
+    /// Last formatted client feedback message delivered via `Ui.add_client_message`.
     pub last_feedback: str
-    /// Last collected log break-effect count (awaiting `TC-GAP-08`).
+    /// Last emitted log break-effect count (`levelEvent 2001`).
     pub last_log_effects: u64
-    /// Last collected leaf break-effect count (awaiting `TC-GAP-08`).
+    /// Last emitted leaf break-effect count (`levelEvent 2001`).
     pub last_leaf_effects: u64
     /// Total rejected C2S packets (for diagnostics and anti-exploit tests).
     pub rejected_c2s: u64
+    /// Total client-side `destroyBlock` predictions vetoed by `on_client_block_break`.
+    pub client_vetoed_breaks: u64
 }
 
 /// Thin 8-byte anchor stored in `marrow.StateLease`.
@@ -105,14 +124,23 @@ pub fn live_state_new(seed: u64) -> LiveState {
         hashes: cached_hashes_new()
         chop_cache: ChopCountCache.new(params)
         store: TreeChopStore.new()
+        server_imitate_dirty: false
         client_logs: Map.new<PosKey, ChoppedLogRecord>()
+        client_applied_materials: Map.new<PosKey, u64>()
+        client_materials_dirty: false
+        client_has_dim: false
+        client_materials_dim: 0i32
+        client_appearance_epoch: 0u64
+        client_tick_count: 0u64
         client_settings: cset
         client_permissions: perms
         client_sent_initial_sync: false
         client_has_permissions: false
+        pending_gui_confirms: [0u8; 4]
         tree_cache: ClientTreeCache.new()
         client_cache_epoch: 1u64
         last_block_change_seq: 0u64
+        last_data_revision: 0u64
         ui: ClientUiState.new()
         classes: BlockClassCache.new()
         scratch: DetectScratch.new(max_l, max_f)
@@ -121,12 +149,12 @@ pub fn live_state_new(seed: u64) -> LiveState {
         tick_stamps: Vec.new<PlayerTickStamp>()
         rng: safe_seed
         dirty: false
-        warned_core_loot: false
         last_outcome: .Ignored
         last_feedback: ""
         last_log_effects: 0u64
         last_leaf_effects: 0u64
         rejected_c2s: 0u64
+        client_vetoed_breaks: 0u64
     }
 }
 
@@ -158,8 +186,20 @@ priv fn log_info(st: LiveState, msg: str) needs { marrow.Core } {
 priv fn mark_store_dirty(mut st: LiveState) needs { marrow.Save } {
     st.dirty = true
     st.client_cache_epoch += 1u64
+    st.client_materials_dirty = true
     st.tree_cache.invalidate()
     marrow.Save.mark_dirty()
+}
+
+priv fn refresh_data_revision(mut st: LiveState) needs { marrow.Data } {
+    let rev: u64 = marrow.Data.data_revision()
+    if rev != st.last_data_revision {
+        st.last_data_revision = rev
+        st.classes.invalidate()
+        st.client_cache_epoch += 1u64
+        st.client_materials_dirty = true
+        st.tree_cache.invalidate()
+    }
 }
 
 priv fn resolve_player_uuid(player_id: u32) -> Uuid128 needs { marrow.WorldRead } {
@@ -195,6 +235,255 @@ priv fn read_state_name(state_id: u32) -> Option<str> needs { marrow.WorldRead }
     } catch {
         std.Malformed { .. } => .None,
     }
+}
+
+priv fn resolve_original_state_id(orig_name: str) -> u32 needs { marrow.WorldRead } {
+    if marrow.WorldRead.block_state_id(orig_name) is .Some(sid) {
+        if sid != 0u32 {
+            return sid
+        }
+    }
+    marrow.WorldRead.block_state_id(DEFAULT_ORIGINAL_STATE) ?? 0u32
+}
+
+priv fn resolve_stripped_state_id(
+    mut st: LiveState,
+    orig_name: str,
+) -> u32 needs { marrow.WorldRead, marrow.Data } {
+    let orig_cls: BlockClass = cache_classify_name(mut st.classes, st.cfg.common, orig_name)
+    let cand: str = stripped_state_candidate(orig_name, orig_cls.has(BC_MUSHROOM_LOG), true)
+    if marrow.WorldRead.block_state_id(cand) is .Some(sid) {
+        if sid != 0u32 {
+            return sid
+        }
+    }
+    if marrow.WorldRead.block_state_id(orig_name) is .Some(osid) {
+        if osid != 0u32 {
+            return osid
+        }
+    }
+    0u32
+}
+
+priv fn apply_block_imitate(pos: PosKey, orig_sid: u32) needs { marrow.WorldWrite } {
+    if orig_sid == 0u32 {
+        return
+    }
+    let _: bool = marrow.WorldWrite.set_block_imitate(
+        pos.dim,
+        pos.x,
+        pos.y,
+        pos.z,
+        orig_sid,
+        MAX_DESTROY_PROGRESS,
+        marrow.IMITATE_CLONE_ITEM | marrow.IMITATE_DESTROY_PROGRESS,
+    )
+}
+
+priv fn clear_block_imitate(pos: PosKey) needs { marrow.WorldWrite } {
+    let _: bool = marrow.WorldWrite.set_block_imitate(pos.dim, pos.x, pos.y, pos.z, 0u32, 0.0f32, 0u32)
+}
+
+priv fn flush_server_imitates(mut st: LiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !st.server_imitate_dirty {
+        return
+    }
+    let keys: [PosKey] = st.store.logs.keys_view()
+    let all_ok: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: PosKey = keys[i]
+        if st.store.logs.get_view(k) is .Some(rec) {
+            let osid: u32 = resolve_original_state_id(rec.original_state_name)
+            if osid != 0u32 {
+                apply_block_imitate(k, osid)
+            } else {
+                all_ok = false
+            }
+        }
+        i += 1u64
+    }
+    if all_ok {
+        st.server_imitate_dirty = false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dir_offset_6(d: u64) -> BlockPos3 {
+    match d {
+        0u64 => bpos(0i32, -1i32, 0i32), // DOWN
+        1u64 => bpos(0i32, 1i32, 0i32),  // UP
+        2u64 => bpos(0i32, 0i32, -1i32), // NORTH
+        3u64 => bpos(0i32, 0i32, 1i32),  // SOUTH
+        4u64 => bpos(-1i32, 0i32, 0i32), // WEST
+        _ => bpos(1i32, 0i32, 0i32),     // EAST
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opposite_face_6(d: u64) -> u8 {
+    match d {
+        0u64 => 1u8, // DOWN -> UP
+        1u64 => 0u8, // UP -> DOWN
+        2u64 => 3u8, // NORTH -> SOUTH
+        3u64 => 2u8, // SOUTH -> NORTH
+        4u64 => 5u8, // WEST -> EAST
+        _ => 4u8,    // EAST -> WEST
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mix_mat_sig(sig: u64, val: u64) -> u64 {
+    let h: u64 = (sig ^ val) * 0x9E37_79B1_85EB_CA87u64
+    h ^ (h >> 29u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn make_sprite_state_slot(target_sprite_hash: u64, state_id: u32, source_face: u8) -> marrow.BlockMaterialSlot {
+    marrow.BlockMaterialSlot {
+        target_sprite_hash
+        material_hash: 0u64
+        material_state_id: state_id
+        match_kind: marrow.MAT_MATCH_SPRITE
+        match_arg: 0u8
+        source_face
+        pad: 0u8
+    }
+}
+
+/// Applies `Gpu.set_block_materials` for one `ChoppedLogRecord` (including `removeBarkOnInteriorLogs`
+/// closed-side caps for adjacent full-cube choppable logs). Returns `true` if synced or up to date.
+priv fn sync_one_block_material(
+    mut st: LiveState,
+    rec: ChoppedLogRecord,
+) -> bool needs { marrow.WorldRead, marrow.Data, marrow.Gpu } {
+    let pos: PosKey = rec.pos
+    let cur_sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    if cur_sid == 0u32 || cur_sid == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    let stripped_sid: u32 = resolve_stripped_state_id(mut st, rec.original_state_name)
+    if stripped_sid == 0u32 {
+        return false
+    }
+    let zslot: marrow.BlockMaterialSlot = make_sprite_state_slot(st.hashes.mat_side_sprite, stripped_sid, marrow.MAT_FACE_AUTO)
+    let slots: [marrow.BlockMaterialSlot; 8] = [zslot, zslot, zslot, zslot, zslot, zslot, zslot, zslot]
+    slots[0u64] = make_sprite_state_slot(st.hashes.mat_side_sprite, stripped_sid, marrow.MAT_FACE_AUTO)
+    slots[1u64] = make_sprite_state_slot(st.hashes.mat_end_sprite, stripped_sid, marrow.MAT_FACE_AUTO)
+    let count: u64 = 2u64
+    let sig: u64 = mix_mat_sig(0x5443_4D41_5400_0001u64, stripped_sid.to_u64())
+    sig = mix_mat_sig(sig, rec.shape.to_u64())
+
+    if st.cfg.client.remove_bark_on_interior_logs {
+        let bp: BlockPos3 = bpos(pos.x, pos.y, pos.z)
+        let d: u64 = 0u64
+        while d < 6u64 {
+            let bit: u8 = 1u8 << d.to_u8()
+            if !shape_is_side_open(rec.shape, bit) {
+                let off: BlockPos3 = dir_offset_6(d)
+                let nb: BlockPos3 = bpos_offset(bp, off.x, off.y, off.z)
+                let nb_sid: u32 = marrow.WorldRead.get_block(pos.dim, nb.x, nb.y, nb.z)
+                if nb_sid != 0u32 && nb_sid != marrow.BLOCK_UNLOADED {
+                    let nb_cls: BlockClass = cache_classify_state(mut st.classes, st.cfg.common, nb_sid)
+                    if nb_cls.is_choppable() && !nb_cls.has(BC_CHOPPED_LOG) && nb_cls.full_cube {
+                        let nb_mat: u32 = match read_state_name(nb_sid) {
+                            .Some(nm) => resolve_stripped_state_id(mut st, nm),
+                            .None => nb_sid,
+                        }
+                        if nb_mat != 0u32 && count < 8u64 {
+                            slots[count] = make_sprite_state_slot(
+                                st.hashes.mat_interior[d],
+                                nb_mat,
+                                opposite_face_6(d),
+                            )
+                            count += 1u64
+                            sig = mix_mat_sig(sig, ((d + 1u64) << 32u64) | nb_mat.to_u64())
+                        }
+                    }
+                }
+            }
+            d += 1u64
+        }
+    }
+
+    if st.client_applied_materials.lookup(pos) == .Some(sig) {
+        return true
+    }
+    if marrow.Gpu.set_block_materials(pos.dim, pos.x, pos.y, pos.z, slots[0u64..count], 0u32) {
+        st.client_applied_materials.insert(pos, sig)
+        return true
+    }
+    false
+}
+
+priv fn sync_client_materials(
+    mut st: LiveState,
+    cur_dim: i32,
+) needs { marrow.WorldRead, marrow.Data, marrow.Gpu } {
+    let app_epoch: u64 = marrow.WorldRead.appearance_epoch()
+    if !st.client_has_dim || st.client_materials_dim != cur_dim || st.client_appearance_epoch != app_epoch {
+        st.client_has_dim = true
+        st.client_materials_dim = cur_dim
+        st.client_appearance_epoch = app_epoch
+        st.client_applied_materials.clear()
+        st.client_materials_dirty = true
+    }
+    if !st.client_materials_dirty {
+        return
+    }
+
+    // 1. Clear overrides for positions no longer in `client_logs`.
+    let applied_keys: [PosKey] = st.client_applied_materials.keys_view()
+    let to_remove: Vec<PosKey> = Vec.new<PosKey>()
+    let ri: u64 = 0u64
+    while ri < applied_keys.len() {
+        let k: PosKey = applied_keys[ri]
+        if !st.client_logs.contains(k) {
+            to_remove.push(k)
+        }
+        ri += 1u64
+    }
+    let empty_slots: [marrow.BlockMaterialSlot; 0] = []
+    let rj: u64 = 0u64
+    while rj < to_remove.len() {
+        let k: PosKey = to_remove[rj]
+        let _: bool = marrow.Gpu.set_block_materials(k.dim, k.x, k.y, k.z, empty_slots, 0u32)
+        let _: Option<u64> = st.client_applied_materials.remove(k)
+        rj += 1u64
+    }
+
+    // 2. Apply/update overrides for chopped logs in `cur_dim` (bounded per tick).
+    let log_keys_view: [PosKey] = st.client_logs.keys_view()
+    let snap: Vec<ChoppedLogRecord> = Vec.new<ChoppedLogRecord>()
+    let li: u64 = 0u64
+    while li < log_keys_view.len() {
+        let k: PosKey = log_keys_view[li]
+        if k.dim == cur_dim {
+            if st.client_logs.get_view(k) is .Some(rec) {
+                snap.push(clone_chopped_record(rec))
+            }
+        }
+        li += 1u64
+    }
+    let updated: u64 = 0u64
+    let any_pending: bool = false
+    let si: u64 = 0u64
+    while si < snap.len() {
+        if updated >= MATERIAL_SYNC_PER_TICK {
+            any_pending = true
+            break
+        }
+        let prev: Option<u64> = st.client_applied_materials.lookup(snap[si].pos)
+        let ok: bool = sync_one_block_material(mut st, snap[si])
+        if !ok {
+            any_pending = true
+        } else if st.client_applied_materials.lookup(snap[si].pos) != prev {
+            updated += 1u64
+        }
+        si += 1u64
+    }
+    st.client_materials_dirty = any_pending
 }
 
 priv fn lookup_record_stats(st: LiveState, key: PosKey, prefer_client: bool) -> Option<(u8, u8, f64)> {
@@ -339,59 +628,134 @@ priv fn broadcast_record_remove(st: LiveState, pos: PosKey) needs { marrow.Net }
     let _: bool = marrow.Net.send_tracking(pos.dim, cx, cz, st.hashes.ch_update_chops, pkt)
 }
 
-priv fn play_thwack(st: LiveState, dim: i32, pos: BlockPos3) needs { marrow.WorldWrite } {
+priv fn play_thwack(st: LiveState, dim: i32, pos: BlockPos3, particle_state_id: u32) needs { marrow.WorldWrite } {
     let wp: marrow.Vec3d = marrow.Vec3d {
         x: pos.x.to_f64() + 0.5f64
         y: pos.y.to_f64() + 0.5f64
         z: pos.z.to_f64() + 0.5f64
     }
-    // `flags = 0` routes to `SoundSource.BLOCKS` via `CMD_SERVER_SOUND` (#408).
-    // Note: `level.addDestroyBlockEffect(pos, state)` awaits `TC-GAP-08`.
+    // `flags = 0` routes to `SoundSource.BLOCKS` via `CMD_SERVER_SOUND` (heard by all nearby players).
     marrow.WorldWrite.play_sound(st.hashes.sound_chop_wood, 0u64, dim, wp, THWACK_VOLUME, THWACK_PITCH, 0u16)
-}
-
-/// Host adapter for real vanilla loot-table rolling (`Block.dropResources` / `Block.getDrops`).
-///
-/// Snapshot `8a9777f1` does not yet expose `WorldWrite.drop_block_loot` (in-flight in Pillar E,
-/// `TC-GAP-02`). Returns `false` so Survival felling / `dropLootOnFirstChop` / Survival
-/// `chopped_log` breaks fail closed without voiding blocks or fabricating fake drop tables.
-@budget(max_heap_allocs: 0)
-priv fn host_supports_block_loot() -> bool {
-    false
-}
-
-priv fn warn_core_loot_once(mut st: LiveState) needs { marrow.Core } {
-    if !st.warned_core_loot {
-        st.warned_core_loot = true
-        marrow.Core.log(
-            .Warn,
-            "[treechop] Survival loot drop blocked pending WorldWrite.drop_block_loot (TC-GAP-02); keeping blocks intact",
+    // Emit `BlockParticleOption(ParticleTypes.BLOCK, state)` wood-chip burst without a duplicate break sound.
+    if particle_state_id != 0u32 {
+        let spread: marrow.Vec3d = marrow.Vec3d { x: 0.28f64, y: 0.28f64, z: 0.28f64 }
+        let _: bool = marrow.WorldWrite.spawn_particle(
+            dim,
+            st.hashes.particle_block,
+            wp,
+            spread,
+            0.12f32,
+            THWACK_PARTICLE_COUNT,
+            particle_state_id.to_u64(),
+            marrow.PARTICLE_FLAG_BLOCK,
         )
     }
 }
 
-priv fn check_tool_allowed(
-    mut st: LiveState,
-    item_hash: u64,
-    block_cls: BlockClass,
-    can_harvest: bool,
-) -> bool needs { marrow.Data } {
-    let allowed_by_list: bool = cache_item_allowed_by_list(mut st.classes, st.cfg.common, st.hashes, item_hash)
-    // Until `TOOL_CHECK_FAST_TOOL` (`TC-GAP-07`) lands, only check `#minecraft:axes` when
-    // `choppingRequiresFastBreakingTool` is explicitly enabled; default is `false`.
-    let is_fast: bool = if st.cfg.common.must_use_fast_breaking_tool {
-        item_hash != 0u64 && marrow.Data.tag_has(st.hashes.tag_axes, resource.key_from_bits(item_hash))
-    } else {
-        true
+priv fn emit_break_effects(dim: i32, ec: EffectCollector) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < ec.len {
+        let fx: BreakEffect = ec.items[i]
+        if fx.state_id != 0u32 {
+            let _: bool = marrow.WorldWrite.level_event(
+                dim,
+                marrow.LEVEL_EVENT_DESTROY_BLOCK,
+                fx.pos.x,
+                fx.pos.y,
+                fx.pos.z,
+                fx.state_id,
+            )
+        }
+        i += 1u64
     }
-    can_chop_with_tool_flags(
+}
+
+priv fn roll_block_loot(
+    pos: PosKey,
+    loot_state_id: u32,
+    credit_player_id: u32,
+    credit_tool: bool,
+    include_be: bool,
+) -> bool needs { marrow.WorldWrite } {
+    if loot_state_id == 0u32 {
+        return true
+    }
+    let tool_slot: u16 = if credit_tool && credit_player_id != 0u32 {
+        marrow.TOOL_SLOT_MAINHAND
+    } else {
+        marrow.TOOL_SLOT_NONE
+    }
+    let flags: u32 = marrow.DROP_LOOT_SPAWN_AFTER_BREAK
+        | marrow.DROP_LOOT_DROP_XP
+        | (if credit_player_id != 0u32 { marrow.DROP_LOOT_CHECK_MAY_INTERACT } else { 0u32 })
+        | (if include_be { marrow.DROP_LOOT_INCLUDE_BE } else { 0u32 })
+    marrow.WorldWrite.drop_block_loot(
+        pos.dim,
+        pos.x,
+        pos.y,
+        pos.z,
+        loot_state_id,
+        credit_player_id,
+        tool_slot,
+        0u64,
+        0u32,
+        flags,
+    )
+}
+
+/// Evaluates `ChopUtil.canChopWithTool` and returns `(allowed, damage_per_block)`.
+priv fn evaluate_tool(
+    mut st: LiveState,
+    player_id: u32,
+    query_host_tool: bool,
+    item_hash: u64,
+    check_state_id: u32,
+    check_cls: BlockClass,
+    fallback_can_harvest: bool,
+) -> (bool, u32) needs { marrow.WorldRead, marrow.Data } {
+    let allowed_by_list: bool = cache_item_allowed_by_list(mut st.classes, st.cfg.common, st.hashes, item_hash)
+    let tc: u32 = if query_host_tool && check_state_id != 0u32 {
+        marrow.WorldRead.block_tool_check(player_id, marrow.TOOL_SLOT_MAINHAND.to_u32(), check_state_id)
+    } else {
+        0u32
+    }
+    let known: bool = (tc & marrow.TOOL_CHECK_KNOWN) != 0u32
+    let needs_tool: bool = if known {
+        (tc & marrow.TOOL_CHECK_NEEDS_TOOL) != 0u32 || check_cls.has(BC_NEEDS_TOOL)
+    } else {
+        check_cls.has(BC_NEEDS_TOOL)
+    }
+    let is_correct: bool = if known {
+        (tc & marrow.TOOL_CHECK_CAN_HARVEST) != 0u32
+    } else {
+        fallback_can_harvest
+    }
+    let is_fast: bool = if known {
+        (tc & marrow.TOOL_CHECK_FAST_TOOL) != 0u32
+    } else {
+        false
+    }
+    let dmg: u32 = if known && !check_cls.zero_hardness {
+        marrow.tool_check_damage_per_block(tc)
+    } else {
+        0u32
+    }
+    let ok: bool = can_chop_with_tool_flags(
         st.cfg.common.must_use_correct_tool_for_drops,
         st.cfg.common.must_use_fast_breaking_tool,
-        block_cls.has(BC_NEEDS_TOOL),
-        can_harvest,
+        needs_tool,
+        is_correct,
         is_fast,
         allowed_by_list,
     )
+    (ok, dmg)
+}
+
+priv fn actor_may_interact(player_id: u32, dim: i32, p: BlockPos3) -> bool needs { marrow.WorldRead } {
+    if player_id == 0u32 {
+        return true
+    }
+    marrow.WorldRead.player_may_interact(player_id, dim, p.x, p.y, p.z)
 }
 
 priv fn find_or_add_stamp(mut st: LiveState, player_id: u32) -> Option<u64> {
@@ -406,7 +770,6 @@ priv fn find_or_add_stamp(mut st: LiveState, player_id: u32) -> Option<u64> {
         i += 1u64
     }
     if st.tick_stamps.len() >= NET_RATE_LIMIT_MAX_BUCKETS {
-        // Evict oldest slot deterministically.
         st.tick_stamps[0u64] = PlayerTickStamp {
             player_id
             last_right_click_tick: TICK_NEVER
@@ -449,10 +812,15 @@ priv fn check_rate_limit(mut st: LiveState, player_id: u32, tick: u64) -> bool {
 
 priv fn apply_single_non_felling_chop(
     mut st: LiveState,
+    player_id: u32,
     dim: i32,
     entry: ChopEntry,
     is_creative: bool,
+    credit_tool_on_first_drop: bool,
 ) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+    if !actor_may_interact(player_id, dim, entry.pos) {
+        return false
+    }
     let key: PosKey = pos_key(dim, entry.pos)
     let cur_sid: u32 = marrow.WorldRead.get_block(dim, entry.pos.x, entry.pos.y, entry.pos.z)
     if cur_sid == 0u32 {
@@ -511,14 +879,20 @@ priv fn apply_single_non_felling_chop(
     match step {
         .NoChange => false,
         .Created { record, added: _, drop_first_chop_loot } => {
-            if drop_first_chop_loot && !host_supports_block_loot() {
-                warn_core_loot_once(mut st)
-                return false
-            }
             let vc: u8 = record.visual_chops()
             let .Some(new_sid) = cache_chopped_state_id(mut st.classes, vc, record.shape, record.waterlogged) else {
                 marrow.Core.log(.Warn, "[treechop] failed to resolve chopped_log block state ID")
                 return false
+            }
+            let orig_sid: u32 = if cur_cls.has(BC_CHOPPED_LOG) {
+                resolve_original_state_id(record.original_state_name)
+            } else {
+                cur_sid
+            }
+            if drop_first_chop_loot {
+                if !roll_block_loot(key, orig_sid, player_id, credit_tool_on_first_drop, true) {
+                    return false
+                }
             }
             let copy_for_net: ChoppedLogRecord = clone_chopped_record(record)
             let copy_for_cli: ChoppedLogRecord = clone_chopped_record(record)
@@ -526,6 +900,7 @@ priv fn apply_single_non_felling_chop(
                 return false
             }
             marrow.WorldWrite.set_block(dim, entry.pos.x, entry.pos.y, entry.pos.z, new_sid)
+            apply_block_imitate(key, orig_sid)
             st.client_logs.insert(key, move copy_for_cli)
             broadcast_record_upsert(st, copy_for_net)
             mark_store_dirty(mut st)
@@ -537,12 +912,14 @@ priv fn apply_single_non_felling_chop(
                 marrow.Core.log(.Warn, "[treechop] failed to resolve chopped_log block state ID")
                 return false
             }
+            let orig_sid: u32 = resolve_original_state_id(record.original_state_name)
             let copy_for_net: ChoppedLogRecord = clone_chopped_record(record)
             let copy_for_cli: ChoppedLogRecord = clone_chopped_record(record)
             if !store_upsert_log(mut st.store, move record) {
                 return false
             }
             marrow.WorldWrite.set_block(dim, entry.pos.x, entry.pos.y, entry.pos.z, new_sid)
+            apply_block_imitate(key, orig_sid)
             st.client_logs.insert(key, move copy_for_cli)
             broadcast_record_upsert(st, copy_for_net)
             mark_store_dirty(mut st)
@@ -558,20 +935,31 @@ priv fn drain_fell_queue(
     let done: u64 = 0u64
     let mutated_store: bool = false
     while done < budget {
-        let .Some(op) = st.fell_queue.pop() else {
+        let .Some(op) = st.fell_queue.peek() else {
             break
         }
-        if op.drop_loot && !host_supports_block_loot() {
-            // Never void a block whose loot cannot be rolled yet (`TC-GAP-02`).
+        let bp: BlockPos3 = bpos(op.pos.x, op.pos.y, op.pos.z)
+        if !actor_may_interact(op.actor_player_id, op.pos.dim, bp) {
+            let _: Option<PendingFellOp> = st.fell_queue.pop()
             continue
         }
         let cur: u32 = marrow.WorldRead.get_block(op.pos.dim, op.pos.x, op.pos.y, op.pos.z)
         if cur == 0u32 || cur != op.expected_state_id {
+            let _: Option<PendingFellOp> = st.fell_queue.pop()
             continue
         }
+        if op.drop_loot {
+            // Queue loot BEFORE removing the block so `DROP_LOOT_INCLUDE_BE` sees any BE,
+            // and stop (leaving `op` queued) if `CmdRing` is full for zero lost loot.
+            if !roll_block_loot(op.pos, op.loot_state_id, op.credit_player_id, op.credit_tool, !op.was_chopped_log) {
+                break
+            }
+        }
+        let _: Option<PendingFellOp> = st.fell_queue.pop()
         if op.was_chopped_log {
             let _: Option<ChoppedLogRecord> = store_remove_log(mut st.store, op.pos)
             let _: Option<ChoppedLogRecord> = st.client_logs.remove(op.pos)
+            clear_block_imitate(op.pos)
             broadcast_record_remove(st, op.pos)
             mutated_store = true
         }
@@ -582,6 +970,7 @@ priv fn drain_fell_queue(
         mark_store_dirty(mut st)
     } else if done > 0u64 {
         st.client_cache_epoch += 1u64
+        st.client_materials_dirty = true
         st.tree_cache.invalidate()
     }
     done
@@ -589,8 +978,8 @@ priv fn drain_fell_queue(
 
 /// Executes one server-authoritative chop or fell attempt at `(dim, pos)`.
 ///
-/// `include_target_in_fell` is `true` for `/treechop chop|fell` (no surrounding vanilla `destroyBlock`
-/// removes `pos`) and `false` for `on_block_break` (vanilla `destroyBlock` finishes removing `pos`).
+/// `is_command` is `true` for `/treechop chop|fell` (empty tool, no tool wear, includes `pos` in
+/// the fell queue because no surrounding vanilla `destroyBlock` removes `pos`).
 priv fn execute_chop(
     mut st: LiveState,
     player_id: u32,
@@ -601,9 +990,12 @@ priv fn execute_chop(
     can_harvest: bool,
     num_chops: i32,
     must_have_leaves: bool,
-    include_target_in_fell: bool,
+    is_command: bool,
     enforce_tick_guards: bool,
 ) -> ChopOutcomeKind needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+    if !actor_may_interact(player_id, dim, pos) {
+        return .Ignored
+    }
     let cur_sid: u32 = marrow.WorldRead.get_block(dim, pos.x, pos.y, pos.z)
     if cur_sid == 0u32 {
         return .Ignored
@@ -612,7 +1004,32 @@ priv fn execute_chop(
     if !cur_cls.is_choppable() {
         return .Ignored
     }
-    if !check_tool_allowed(mut st, item_hash, cur_cls, can_harvest) {
+    let key: PosKey = pos_key(dim, pos)
+    let (check_sid, check_cls): (u32, BlockClass) = if cur_cls.has(BC_CHOPPED_LOG) {
+        match lookup_record_orig_name(st, key, false) {
+            .Some(oname) => {
+                let osid: u32 = resolve_original_state_id(oname)
+                if osid != 0u32 {
+                    (osid, cache_classify_state(mut st.classes, st.cfg.common, osid))
+                } else {
+                    (cur_sid, cur_cls)
+                }
+            },
+            .None => (cur_sid, cur_cls),
+        }
+    } else {
+        (cur_sid, cur_cls)
+    }
+    let (tool_ok, dmg_per_block): (bool, u32) = evaluate_tool(
+        mut st,
+        player_id,
+        player_id != 0u32 && !is_command,
+        item_hash,
+        check_sid,
+        check_cls,
+        can_harvest,
+    )
+    if !tool_ok {
         return .Ignored
     }
     if enforce_tick_guards && player_id != 0u32 {
@@ -649,19 +1066,11 @@ priv fn execute_chop(
     let ready: bool = !sum.stopped_early && enough_chops_to_fell(mut st.chop_cache, total_chops, sum.mass)
 
     if !ready {
-        if should_drop_on_first_chop(
-            is_creative,
-            st.cfg.common.drop_loot_for_chopped_blocks,
-            st.cfg.common.drop_loot_on_first_chop,
-        ) && !host_supports_block_loot() {
-            warn_core_loot_once(mut st)
-            return .BlockedOnCoreLoot
-        }
         let entries: Vec<ChopEntry> = run_live_chop_plan(mut st, dim, pos, num_chops)
         let any_applied: bool = false
         let i: u64 = 0u64
         while i < entries.len() {
-            if apply_single_non_felling_chop(mut st, dim, entries[i], is_creative) {
+            if apply_single_non_felling_chop(mut st, player_id, dim, entries[i], is_creative, !is_command) {
                 any_applied = true
             }
             i += 1u64
@@ -675,18 +1084,32 @@ priv fn execute_chop(
                 st.tick_stamps[si].last_chop_tick = now
             }
         }
-        // Note: `tool.mineBlock` (`WorldWrite.damage_player_item`) merged in PR #465 after `8a9777f1` (`TC-GAP-04`).
-        play_thwack(st, dim, pos)
+        // Apply `tool.mineBlock` durability wear (after any `dropLootOnFirstChop` enqueue;
+        // Marrow #612 also preserves the pre-damage slot snapshot for `CMD_DROP_BLOCK_LOOT`).
+        if !is_creative && !is_command && player_id != 0u32 && dmg_per_block > 0u32 {
+            let _: marrow.ItemDamageResult = marrow.WorldWrite.damage_player_item(
+                player_id,
+                marrow.PLAYER_SLOT_MAIN_HAND,
+                dmg_per_block,
+            )
+        }
+        // On a fresh log, spray its bark/original particles; on an already-chopped log, spray stripped wood!
+        let part_sid: u32 = if cur_cls.has(BC_CHOPPED_LOG) {
+            match lookup_record_orig_name(st, key, false) {
+                .Some(oname) => {
+                    let ss: u32 = resolve_stripped_state_id(mut st, oname)
+                    if ss != 0u32 { ss } else { check_sid }
+                },
+                .None => check_sid,
+            }
+        } else {
+            cur_sid
+        }
+        play_thwack(st, dim, pos, part_sid)
         return .Chopped
     }
 
-    // Ready to fell! In Survival, fail closed until `WorldWrite.drop_block_loot` (`TC-GAP-02`) lands.
-    if !is_creative && !host_supports_block_loot() {
-        warn_core_loot_once(mut st)
-        return .BlockedOnCoreLoot
-    }
-
-    // Re-run with `collect_leaves = true` when leaves should be broken/decayed.
+    // Ready to fell! Re-run with `collect_leaves = true` when leaves should be broken/decayed.
     if break_leaves {
         let full_opts: DetectOptions = DetectOptions {
             must_have_leaves
@@ -715,7 +1138,11 @@ priv fn execute_chop(
     }
 
     let water_sid: u32 = if is_creative { 0u32 } else { cache_water_source_state_id(mut st.classes) }
-    let credit: FellCreditStrategy = st.cfg.common.fell_credit_strategy
+    let credit: FellCreditStrategy = if is_command && st.cfg.common.fell_credit_strategy == .PlayerAndTool {
+        .PlayerNotTool
+    } else {
+        st.cfg.common.fell_credit_strategy
+    }
     let drop_chopped: bool = st.cfg.common.drop_loot_for_chopped_blocks
     let has_ppos: bool = player_id != 0u32
     let ppos: marrow.Vec3d = if has_ppos {
@@ -730,7 +1157,11 @@ priv fn execute_chop(
     let i: u64 = 0u64
     while i < logs.len() {
         let lp: BlockPos3 = logs[i]
-        if lp == pos && !include_target_in_fell {
+        if lp == pos && !is_command {
+            i += 1u64
+            continue
+        }
+        if !actor_may_interact(player_id, dim, lp) {
             i += 1u64
             continue
         }
@@ -739,16 +1170,20 @@ priv fn execute_chop(
             let lcls: BlockClass = cache_classify_state(mut st.classes, st.cfg.common, lsid)
             let lk: PosKey = pos_key(dim, lp)
             let was_cl: bool = lcls.has(BC_CHOPPED_LOG)
-            let (loot_sid, already_dropped): (u32, bool) = if was_cl {
+            let (loot_sid, fx_sid, already_dropped): (u32, u32, bool) = if was_cl {
                 match store_get_log_cloned(st.store, lk) {
-                    .Some(rec) => (marrow.WorldRead.block_state_id(rec.original_state_name) ?? 0u32, rec.loot_dropped),
-                    .None => (0u32, true),
+                    .Some(rec) => {
+                        let os: u32 = resolve_original_state_id(rec.original_state_name)
+                        let ss: u32 = resolve_stripped_state_id(mut st, rec.original_state_name)
+                        (os, if ss != 0u32 { ss } else { os }, rec.loot_dropped)
+                    },
+                    .None => (0u32, lsid, true),
                 }
             } else {
-                (lsid, false)
+                (lsid, lsid, false)
             }
             if lp != pos {
-                log_fx.offer(lp, lsid)
+                log_fx.offer(lp, fx_sid)
             }
             let op: PendingFellOp = make_log_fell_op(
                 lk, lsid, loot_sid, lcls.waterlogged, water_sid,
@@ -762,6 +1197,10 @@ priv fn execute_chop(
     let j: u64 = 0u64
     while j < leaves.len() {
         let fp: BlockPos3 = leaves[j]
+        if !actor_may_interact(player_id, dim, fp) {
+            j += 1u64
+            continue
+        }
         let fsid: u32 = marrow.WorldRead.get_block(dim, fp.x, fp.y, fp.z)
         if fsid != 0u32 {
             let fcls: BlockClass = cache_classify_state(mut st.classes, st.cfg.common, fsid)
@@ -776,7 +1215,12 @@ priv fn execute_chop(
         j += 1u64
     }
 
-    // Record selected break-effect counts; emitting `levelEvent(2001, ...)` awaits `TC-GAP-08`.
+    // Emit vanilla `levelEvent(2001, pos, state_id)` break particles + sound for sampled logs & leaves.
+    emit_break_effects(dim, log_fx)
+    emit_break_effects(dim, leaf_fx)
+    if is_command {
+        let _: bool = marrow.WorldWrite.level_event(dim, marrow.LEVEL_EVENT_DESTROY_BLOCK, pos.x, pos.y, pos.z, check_sid)
+    }
     st.last_log_effects = log_fx.len
     st.last_leaf_effects = leaf_fx.len
 
@@ -790,6 +1234,37 @@ priv fn execute_chop(
     // Drain the first bounded batch immediately; remaining blocks drain in `on_server_tick`.
     let _: u64 = drain_fell_queue(mut st, FELL_OPS_PER_TICK)
     .Felled
+}
+
+/// Drops original-state loot (if owed) and removes a directly broken `treechop:chopped_log` record.
+/// Returns `true` when the break may proceed (with `suppress_vanilla_drops`), `false` to cancel on ring-full.
+priv fn finish_direct_chopped_log_break(
+    mut st: LiveState,
+    key: PosKey,
+    player_id: u32,
+    is_creative: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let rec_opt: Option<ChoppedLogRecord> = store_get_log_cloned(st.store, key)
+    let (orig_sid, already_dropped): (u32, bool) = match rec_opt {
+        .Some(r) => (resolve_original_state_id(r.original_state_name), r.loot_dropped),
+        .None => (0u32, true),
+    }
+    let need_drop: bool = should_drop_chopped_record_loot(
+        is_creative,
+        st.cfg.common.drop_loot_for_chopped_blocks,
+        already_dropped,
+    )
+    if need_drop && orig_sid != 0u32 {
+        if !roll_block_loot(key, orig_sid, player_id, player_id != 0u32, false) {
+            return false
+        }
+    }
+    let _: Option<ChoppedLogRecord> = store_remove_log(mut st.store, key)
+    let _: Option<ChoppedLogRecord> = st.client_logs.remove(key)
+    clear_block_imitate(key)
+    broadcast_record_remove(st, key)
+    mark_store_dirty(mut st)
+    true
 }
 
 priv fn send_settings_request(mut st: LiveState, event: RequestEvent, settings: [Setting]) needs { marrow.Net } {
@@ -836,11 +1311,11 @@ priv fn broadcast_permissions(st: LiveState) needs { marrow.WorldRead, marrow.Ne
     }
 }
 
-priv fn try_open_settings_screen(mut st: LiveState) -> bool needs { marrow.Ui } {
-    if marrow.Ui.gui_screen_open() {
+priv fn try_open_settings_screen_ex(mut st: LiveState, flags: u32, allow_over_open: bool) -> bool needs { marrow.Ui } {
+    if !allow_over_open && marrow.Ui.gui_screen_open() {
         return false
     }
-    if marrow.Ui.open_local_screen(SETTINGS_SCREEN_ID) {
+    if marrow.Ui.open_local_screen_ex(SETTINGS_SCREEN_ID, flags) {
         st.ui.open = true
         st.ui.seen_open = marrow.Ui.gui_screen_open()
             && marrow.Ui.gui_screen_id() == SETTINGS_SCREEN_ID.to_u32()
@@ -882,11 +1357,47 @@ priv fn apply_loaded_config(mut st: LiveState, move cfg: TreeChopConfig) {
     st.classes.invalidate()
     scratch_ensure_capacity(mut st.scratch, ml, mf)
     st.client_cache_epoch += 1u64
+    st.client_materials_dirty = true
     st.tree_cache.invalidate()
 }
 
+priv fn poll_client_keybinds(mut st: LiveState) needs { marrow.Input, marrow.Ui, marrow.Net } {
+    let screen_open: bool = marrow.Ui.gui_screen_open()
+    let ours_open: bool = screen_open
+        && marrow.Ui.gui_screen_id() == SETTINGS_SCREEN_ID.to_u32()
+        && !marrow.Ui.is_screen_suspended()
+    let can_act: bool = !screen_open || ours_open
+
+    let p_open: bool = marrow.Input.keybind_just_pressed(st.hashes.kb_open_settings)
+    let p_toggle: bool = marrow.Input.keybind_just_pressed(st.hashes.kb_toggle_chopping)
+    let p_sneak: bool = marrow.Input.keybind_just_pressed(st.hashes.kb_cycle_sneak)
+
+    if !can_act {
+        return
+    }
+    if p_open {
+        if ours_open {
+            close_settings_screen(mut st)
+        } else {
+            let _: bool = try_open_settings_screen_ex(mut st, marrow.SCREEN_FLAG_PAUSE, false)
+        }
+        return
+    }
+    if p_toggle {
+        let next: bool = !st.client_settings.chopping_enabled
+        let one: [Setting; 1] = [setting_bool(.Chopping, next)]
+        send_settings_request(mut st, .Request, one)
+        return
+    }
+    if p_sneak {
+        let next_sb: SneakBehavior = sneak_cycle(st.client_settings.sneak_behavior)
+        let one: [Setting; 1] = [setting_sneak(next_sb)]
+        send_settings_request(mut st, .Request, one)
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Public Marrow hooks
+// Public Marrow hooks (19 total)
 // ---------------------------------------------------------------------------
 
 /// Initializes `treechop` state and loads configuration.
@@ -908,6 +1419,7 @@ pub fn on_shutdown() needs { marrow.Core } {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
         ui_clear_screen(mut sl[0u64].ui)
         sl[0u64].fell_queue.clear()
+        sl[0u64].client_applied_materials.clear()
         marrow.state_release<StateAnchor>(move lease)
     }
     marrow.state_drop<StateAnchor>()
@@ -938,10 +1450,13 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
     sl[0u64].rate_limits.clear()
     sl[0u64].tick_stamps.clear()
     sl[0u64].client_logs.clear()
+    sl[0u64].client_applied_materials.clear()
+    sl[0u64].client_has_dim = false
+    sl[0u64].client_materials_dirty = true
     sl[0u64].client_sent_initial_sync = false
     sl[0u64].client_has_permissions = false
+    sl[0u64].pending_gui_confirms = [0u8; 4]
     sl[0u64].last_block_change_seq = 0u64
-    sl[0u64].warned_core_loot = false
 
     let cfg: TreeChopConfig = load_config()
     apply_loaded_config(mut sl[0u64], move cfg)
@@ -964,7 +1479,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
         sl[0u64].store = TreeChopStore.new()
     }
 
-    // Seed local singleplayer client mirror from the loaded store.
+    // Seed local singleplayer client mirror from the loaded store and schedule `set_block_imitate` restore.
     let keys: [PosKey] = sl[0u64].store.logs.keys_view()
     let i: u64 = 0u64
     while i < keys.len() {
@@ -973,6 +1488,8 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
         }
         i += 1u64
     }
+    sl[0u64].server_imitate_dirty = !sl[0u64].store.logs.is_empty()
+    sl[0u64].client_materials_dirty = !sl[0u64].client_logs.is_empty()
     sl[0u64].dirty = false
 }
 
@@ -989,38 +1506,51 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save } {
     }
 }
 
-/// Drains the bounded per-tick tree-felling queue.
-pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+/// Refreshes tag caches on `/reload`, restores `set_block_imitate`, and drains the bounded felling queue.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    refresh_data_revision(mut sl[0u64])
+    if sl[0u64].server_imitate_dirty {
+        flush_server_imitates(mut sl[0u64])
+    }
     if sl[0u64].fell_queue.len() > 0u64 {
         let _: u64 = drain_fell_queue(mut sl[0u64], FELL_OPS_PER_TICK)
     }
 }
 
-/// Handles initial client settings sync, `MarrowScreen` lifecycle tracking, and `tree_cache` invalidation.
-pub fn on_client_tick() needs { marrow.Core, marrow.WorldRead, marrow.Ui, marrow.Net } {
+/// Handles `TBL_KEYBIND` polling, initial settings sync, `MarrowScreen` tracking, `tree_cache`
+/// invalidation, and `Gpu.set_block_materials` synchronization for multi-wood chopped logs.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, marrow.Data, marrow.Ui, marrow.Gpu, marrow.Net } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].client_tick_count += 1u64
 
-    // Track `open_local_screen` acknowledgment so external closes clear `ui.open`.
+    refresh_data_revision(mut sl[0u64])
+
+    // Track `open_local_screen_ex` acknowledgment so external closes clear `ui.open`.
     if sl[0u64].ui.open {
         let is_ours: bool = marrow.Ui.gui_screen_open()
             && marrow.Ui.gui_screen_id() == SETTINGS_SCREEN_ID.to_u32()
         if is_ours {
             sl[0u64].ui.seen_open = true
-        } else if sl[0u64].ui.seen_open {
+        } else if sl[0u64].ui.seen_open && !marrow.Ui.is_screen_suspended() {
             ui_clear_screen(mut sl[0u64].ui)
-        } else if sl[0u64].ui.open_ack_ticks > 0u8 {
-            sl[0u64].ui.open_ack_ticks -= 1u8
-        } else {
-            ui_clear_screen(mut sl[0u64].ui)
+        } else if !sl[0u64].ui.seen_open {
+            if sl[0u64].ui.open_ack_ticks > 0u8 {
+                sl[0u64].ui.open_ack_ticks -= 1u8
+            } else {
+                ui_clear_screen(mut sl[0u64].ui)
+            }
         }
     }
 
-    // Invalidate `tree_cache` whenever any mirrored block changes.
+    // Poll all 3 rebindable `TBL_KEYBIND` entries.
+    poll_client_keybinds(mut sl[0u64])
+
+    // Invalidate `tree_cache` and refresh neighbor interior-bark caps whenever any block changes.
     let changes: [marrow.BlockChange; 16] = [marrow.block_change_empty(); 16]
     let got: u32 = marrow.WorldRead.block_changes(sl[0u64].last_block_change_seq, mut changes)
     if got > 0u32 {
@@ -1031,49 +1561,150 @@ pub fn on_client_tick() needs { marrow.Core, marrow.WorldRead, marrow.Ui, marrow
         }
         sl[0u64].client_cache_epoch += 1u64
         sl[0u64].tree_cache.invalidate()
+        if !sl[0u64].client_logs.is_empty() {
+            sl[0u64].client_materials_dirty = true
+        }
     }
 
+    let wid: marrow.WorldIdentity = marrow.WorldRead.world_identity()
+    let has_player: bool = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID).is_some()
+    let connected: bool = marrow.world_identity_is_connected(wid) || has_player
+
     // Send `FirstTimeSync` once after entering a world (mirrors upstream `Client.syncOnJoin`).
-    if !sl[0u64].client_sent_initial_sync {
-        let wid: marrow.WorldIdentity = marrow.WorldRead.world_identity()
-        let has_player: bool = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID).is_some()
-        if marrow.world_identity_is_connected(wid) || has_player {
-            sl[0u64].client_sent_initial_sync = true
-            let init_s: ChopSettings = sl[0u64].cfg.client.to_chop_settings()
-            sl[0u64].client_settings = init_s
-            let all: [Setting; 4] = init_s.all()
-            send_settings_request(mut sl[0u64], .FirstTimeSync, all)
+    if !sl[0u64].client_sent_initial_sync && connected {
+        sl[0u64].client_sent_initial_sync = true
+        let init_s: ChopSettings = sl[0u64].cfg.client.to_chop_settings()
+        sl[0u64].client_settings = init_s
+        let all: [Setting; 4] = init_s.all()
+        send_settings_request(mut sl[0u64], .FirstTimeSync, all)
+    }
+
+    // Sync `Gpu.set_block_materials` once the client world is active (and retry unloaded chunks periodically).
+    if has_player {
+        let cur_dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+        if !sl[0u64].client_logs.is_empty() && (sl[0u64].client_tick_count % 20u64) == 0u64 {
+            if sl[0u64].client_applied_materials.len() < sl[0u64].client_logs.len() {
+                sl[0u64].client_materials_dirty = true
+            }
         }
+        sync_client_materials(mut sl[0u64], cur_dim)
+    } else if sl[0u64].client_has_dim {
+        // Disconnected or between levels: `Mc264MimicModels.reset()` ran on the host.
+        sl[0u64].client_has_dim = false
+        sl[0u64].client_applied_materials.clear()
+        sl[0u64].client_materials_dirty = !sl[0u64].client_logs.is_empty()
     }
 }
 
-/// Handles `Escape` (close `ClientSettingsScreen`) and default `N` (`open_settings_overlay`).
-///
-/// Note: Controls-screen rebinding and the two default-unbound keybinds (`toggle_chopping`,
-/// `cycle_sneak_behavior`) are registered in `TBL_KEYBIND` and await `Input.keybind_just_pressed`
-/// (PR #496, `TC-GAP-06`).
+/// Handles `Escape` to close `ClientSettingsScreen` (keybinds are polled via `Input.keybind_just_pressed`).
 pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
 
-    let screen_open: bool = marrow.Ui.gui_screen_open()
-    let ours_open: bool = screen_open && marrow.Ui.gui_screen_id() == SETTINGS_SCREEN_ID.to_u32()
-
+    let ours_open: bool = marrow.Ui.gui_screen_open()
+        && marrow.Ui.gui_screen_id() == SETTINGS_SCREEN_ID.to_u32()
+        && !marrow.Ui.is_screen_suspended()
     if ours_open && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
         close_settings_screen(mut sl[0u64])
-        return
-    }
-    if marrow.Input.mods_mask() == 0u8 && marrow.Input.key_just_pressed(marrow.KEY_N) {
-        if ours_open {
-            close_settings_screen(mut sl[0u64])
-        } else if !screen_open {
-            let _: bool = try_open_settings_screen(mut sl[0u64])
-        }
     }
 }
 
-/// Sends server `Permissions` and synced `ChopSettings` (plus nearby chopped logs) when a player joins.
+/// Opens `ClientSettingsScreen` when requested by Mod Menu (`SCREEN_EVENT_OPEN_CONFIG`).
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else {
+        return
+    }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    let target: str = marrow.Core.command_text()
+    let is_self: bool = target == MOD_ID
+        || ev.target_mod_hash == sl[0u64].hashes.mod_id_hash
+        || (target.is_empty() && ev.target_mod_hash == 0u64)
+    if !is_self {
+        return
+    }
+    let in_world: bool = (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32
+    let flags: u32 = if in_world {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE
+    } else {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+    }
+    let _: bool = try_open_settings_screen_ex(mut sl[0u64], flags, true)
+}
+
+/// Vetoes local client-side `MultiPlayerGameMode.destroyBlock` prediction on non-felling chops
+/// (mirrors upstream `MultiPlayerGameModeMixin`) so the log never flickers to air before the
+/// server's `treechop:chopped_log` update arrives.
+pub fn on_client_block_break(ev: marrow.ClientBlockBreakEvent) needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    if !player_wants_to_chop(sl[0u64].cfg.common.enabled, ev.creative, ev.sneaking, sl[0u64].client_settings) {
+        return
+    }
+    let pos: BlockPos3 = bpos(ev.x, ev.y, ev.z)
+    let sid: u32 = if ev.block_state_id != 0u32 {
+        ev.block_state_id
+    } else {
+        marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+    }
+    if sid == 0u32 {
+        return
+    }
+    let cls: BlockClass = classify_state_in(mut sl[0u64], sid)
+    if !cls.is_choppable() {
+        return
+    }
+    let (check_sid, check_cls): (u32, BlockClass) = if cls.has(BC_CHOPPED_LOG) {
+        match lookup_record_orig_name(sl[0u64], pos_key(ev.dim, pos), true) {
+            .Some(oname) => {
+                let osid: u32 = resolve_original_state_id(oname)
+                if osid != 0u32 { (osid, classify_state_in(mut sl[0u64], osid)) } else { (sid, cls) }
+            },
+            .None => (sid, cls),
+        }
+    } else {
+        (sid, cls)
+    }
+    let (tool_ok, _dmg): (bool, u32) = evaluate_tool(
+        mut sl[0u64],
+        marrow.LOCAL_PLAYER_ID,
+        true,
+        ev.item_hash,
+        check_sid,
+        check_cls,
+        !check_cls.has(BC_NEEDS_TOOL),
+    )
+    if !tool_ok {
+        return
+    }
+    let opts: DetectOptions = DetectOptions {
+        must_have_leaves: sl[0u64].client_settings.trees_must_have_leaves
+        fell_leaves_strategy: sl[0u64].cfg.common.fell_leaves_strategy
+        quick_proper_only: false
+        collect_leaves: false
+        incoming_chops_for_early_stop: 1i32
+    }
+    let sum: DetectSummary = run_live_detect(mut sl[0u64], ev.dim, pos, opts, true)
+    if !sum.is_proper || sum.log_count == 0u64 {
+        return
+    }
+    let total: i32 = prim.sat_add_i32(sum.base_chops, 1i32)
+    let felled: bool = !sum.stopped_early && enough_chops_to_fell(mut sl[0u64].chop_cache, total, sum.mass)
+    if !felled {
+        sl[0u64].client_vetoed_breaks += 1u64
+        marrow.Core.cancel_event()
+    }
+}
+
+/// Sends server `Permissions`, synced `ChopSettings`, and active chopped logs when a player joins.
 pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if ev.player_id == 0u32 {
@@ -1168,8 +1799,8 @@ pub fn on_block_interact() needs { marrow.Core } {
     }
 }
 
-/// Handles server-authoritative block breaking for `treechop:chopped_log` and (once Pillar E
-/// `TC-GAP-01` lands) vanilla choppable logs, plus passive-removal cleanup (`EV_FLAG_COMMITTED`).
+/// Handles server-authoritative block breaking for vanilla choppable logs and `treechop:chopped_log`,
+/// plus passive-removal cleanup (`EV_FLAG_COMMITTED`).
 pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let .Some(lease) = claim_state() else { return }
@@ -1190,6 +1821,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         if !still_cl {
             if store_remove_log(mut sl[0u64].store, key).is_some() {
                 let _: Option<ChoppedLogRecord> = sl[0u64].client_logs.remove(key)
+                clear_block_imitate(key)
                 broadcast_record_remove(sl[0u64], key)
                 mark_store_dirty(mut sl[0u64])
             }
@@ -1241,20 +1873,13 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 marrow.Core.cancel_event()
                 return
             },
-            .BlockedOnCoreLoot => {
-                // Keep `chopped_log` (or vanilla log) intact rather than voiding Survival loot.
-                if is_cl {
-                    marrow.Core.cancel_event()
-                }
-                return
-            },
             .Felled => {
                 if is_cl {
-                    let _: Option<ChoppedLogRecord> = store_remove_log(mut sl[0u64].store, key)
-                    let _: Option<ChoppedLogRecord> = sl[0u64].client_logs.remove(key)
-                    broadcast_record_remove(sl[0u64], key)
-                    mark_store_dirty(mut sl[0u64])
-                    marrow.Core.suppress_vanilla_drops()
+                    if finish_direct_chopped_log_break(mut sl[0u64], key, ev.player_id, is_creative) {
+                        marrow.Core.suppress_vanilla_drops()
+                    } else {
+                        marrow.Core.cancel_event()
+                    }
                 }
                 return
             },
@@ -1262,32 +1887,17 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         }
     }
 
-    // Normal (non-chopping) break of an existing `treechop:chopped_log`.
+    // Normal (non-chopping) break of an existing `treechop:chopped_log`: drop its original log loot.
     if is_cl {
-        let already_dropped: bool = match sl[0u64].store.logs.get_view(key) {
-            .Some(r) => r.loot_dropped,
-            .None => true,
-        }
-        let need_drop: bool = should_drop_chopped_record_loot(
-            is_creative,
-            sl[0u64].cfg.common.drop_loot_for_chopped_blocks,
-            already_dropped,
-        )
-        if need_drop && !host_supports_block_loot() {
-            warn_core_loot_once(mut sl[0u64])
-            sl[0u64].last_outcome = .BlockedOnCoreLoot
+        if finish_direct_chopped_log_break(mut sl[0u64], key, ev.player_id, is_creative) {
+            marrow.Core.suppress_vanilla_drops()
+        } else {
             marrow.Core.cancel_event()
-            return
         }
-        let _: Option<ChoppedLogRecord> = store_remove_log(mut sl[0u64].store, key)
-        let _: Option<ChoppedLogRecord> = sl[0u64].client_logs.remove(key)
-        broadcast_record_remove(sl[0u64], key)
-        mark_store_dirty(mut sl[0u64])
-        marrow.Core.suppress_vanilla_drops()
     }
 }
 
-/// Handles `/treechop chop <x> <y> <z> <chopCount>` and `/treechop fell <x> <y> <z>` (`perm_level >= 2`).
+/// Handles `/treechop chop <chopPos> <chopCount>` and `/treechop fell <chopPos>` (`perm_level >= 2`).
 pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
     let ce: marrow.CommandEvent = marrow.current_command_event()
     let cmd: TreeChopCommand = parse_treechop_command(ce.text)
@@ -1300,7 +1910,13 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
 
     if ce.perm_level < command_required_perm(cmd) {
-        log_info(sl[0u64], "[treechop] denied /treechop command (requires permission level 2)")
+        if ce.sender_id != 0u32 {
+            let _: bool = marrow.WorldWrite.send_player_message(
+                ce.sender_id,
+                marrow.MSG_KIND_SYSTEM,
+                "§cYou do not have permission to run /treechop.",
+            )
+        }
         sl[0u64].last_outcome = .Ignored
         return
     }
@@ -1344,7 +1960,13 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
             )
         },
         .Invalid => {
-            log_info(sl[0u64], "[treechop] usage: /treechop chop <x> <y> <z> <count> | /treechop fell <x> <y> <z>")
+            if ce.sender_id != 0u32 {
+                let _: bool = marrow.WorldWrite.send_player_message(
+                    ce.sender_id,
+                    marrow.MSG_KIND_SYSTEM,
+                    "§cUsage: /treechop chop <x> <y> <z> <count> | /treechop fell <x> <y> <z>",
+                )
+            }
             sl[0u64].last_outcome = .Ignored
         },
         .NotOurs => {},
@@ -1408,8 +2030,9 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.WorldRead, marrow.Save, marrow.N
     }
 }
 
-/// Processes strictly validated S2C packets (`server_confirm_settings`, `server_permissions`, `server_update_chops`).
-pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Assets } {
+/// Processes strictly validated S2C packets (`server_confirm_settings`, `server_permissions`,
+/// `server_update_chops`), delivering hotkey feedback messages and updating `Gpu.set_block_materials`.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Gpu } {
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
@@ -1441,9 +2064,16 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Assets } 
                 while k < pkt.count.to_u64() {
                     let cs: ConfirmedSetting = pkt.settings[k]
                     let _: bool = sl[0u64].client_settings.set_setting(cs.setting)
-                    if !screen_open && sl[0u64].cfg.client.show_feedback_messages {
+                    let fi: u64 = field_to_u8(cs.setting.field).to_u64()
+                    let from_gui: bool = if fi < 4u64 && sl[0u64].pending_gui_confirms[fi] > 0u8 && cs.event != .Silent {
+                        sl[0u64].pending_gui_confirms[fi] = sl[0u64].pending_gui_confirms[fi] - 1u8
+                        true
+                    } else {
+                        false
+                    }
+                    if !screen_open && sl[0u64].cfg.client.show_feedback_messages && (!from_gui || cs.event == .Deny) {
                         if format_confirm_feedback(cs) is .Some(msg) {
-                            // Delivering to local chat awaits `Ui.add_client_message` (PR #499, `TC-GAP-10`).
+                            let _: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
                             sl[0u64].last_feedback = move msg
                         }
                     }
@@ -1456,6 +2086,7 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Assets } 
 
     // 3. ServerUpdateChopsPacket
     let ubuf: [u8; 320] = [0u8; 320]
+    let empty_slots: [marrow.BlockMaterialSlot; 0] = []
     let ui_cnt: u64 = 0u64
     while ui_cnt < NET_RECV_PER_HOOK {
         let .Some((_sid, len)) = marrow.Net.recv(sl[0u64].hashes.ch_update_chops, mut ubuf) else { break }
@@ -1465,11 +2096,20 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Assets } 
                 match pkt {
                     .Remove { pos } => {
                         let _: Option<ChoppedLogRecord> = sl[0u64].client_logs.remove(pos)
+                        if sl[0u64].client_applied_materials.remove(pos).is_some() {
+                            let _: bool = marrow.Gpu.set_block_materials(pos.dim, pos.x, pos.y, pos.z, empty_slots, 0u32)
+                        }
+                        sl[0u64].client_materials_dirty = true
                     },
                     .Upsert { record } => {
                         let k: PosKey = record.pos
                         if sl[0u64].client_logs.contains(k) || sl[0u64].client_logs.len() < MAX_CHOPPED_LOG_RECORDS {
+                            let rec_copy: ChoppedLogRecord = clone_chopped_record(record)
                             sl[0u64].client_logs.insert(k, move record)
+                            if sl[0u64].client_has_dim && k.dim == sl[0u64].client_materials_dim {
+                                let _: bool = sync_one_block_material(mut sl[0u64], rec_copy)
+                            }
+                            sl[0u64].client_materials_dirty = true
                         }
                     },
                 }
@@ -1480,36 +2120,54 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Assets } 
     }
 }
 
-priv fn should_show_chop_indicator(
+/// Evaluates `(visible, mirror_left_hand)` for the crosshair `ChopIndicator`.
+priv fn evaluate_chop_indicator(
     mut st: LiveState,
-) -> bool needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+) -> (bool, bool) needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Data } {
     if !st.cfg.client.show_chopping_indicators || !st.cfg.common.enabled {
-        return false
+        return (false, false)
+    }
+    if marrow.Ui.gui_screen_open() {
+        return (false, false)
+    }
+    let bars_left: bool = match marrow.Ui.hud_bars() {
+        .Some(bars) => {
+            let blocked_mask: u32 = marrow.HUD_BAR_FLAG_HUD_HIDDEN
+                | marrow.HUD_BAR_FLAG_SCREEN_OPEN
+                | marrow.HUD_BAR_FLAG_OVERLAY_OPEN
+                | marrow.HUD_BAR_FLAG_SPECTATOR
+            if (bars.flags & blocked_mask) != 0u32 {
+                return (false, false)
+            }
+            bars.main_arm == marrow.MAIN_ARM_LEFT
+        },
+        .None => false,
     }
     let hud_hidden: str = marrow.Core.cfg_get_str("hud.hidden", "false")
     if hud_hidden == "true" || hud_hidden == "1" {
-        return false
+        return (false, false)
     }
     let .Some(vit) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
-        return false
+        return (false, false)
     }
     if vit.game_mode == marrow.GAME_MODE_SPECTATOR || vit.target_kind != marrow.TARGET_BLOCK {
-        return false
+        return (false, false)
     }
     let is_creative: bool = vit.game_mode == marrow.GAME_MODE_CREATIVE
     let is_sneaking: bool = (vit.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+    let mirror_left: bool = (vit.flags & marrow.PLAYER_FLAG_LEFT_HANDED) != 0u32 || bars_left
     if !player_wants_to_chop(st.cfg.common.enabled, is_creative, is_sneaking, st.client_settings) {
-        return false
+        return (false, mirror_left)
     }
     let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
     let pos: BlockPos3 = bpos(vit.target_bx, vit.target_by, vit.target_bz)
     let sid: u32 = marrow.WorldRead.get_block(dim, pos.x, pos.y, pos.z)
     if sid == 0u32 {
-        return false
+        return (false, mirror_left)
     }
     let cls: BlockClass = cache_classify_state(mut st.classes, st.cfg.common, sid)
     if !cls.is_choppable() {
-        return false
+        return (false, mirror_left)
     }
     let sel: u32 = marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64())
     let held_hash: u64 = if sel <= marrow.PLAYER_MAX_HOTBAR_SLOT {
@@ -1518,8 +2176,17 @@ priv fn should_show_chop_indicator(
     } else {
         0u64
     }
-    if !check_tool_allowed(mut st, held_hash, cls, true) {
-        return false
+    let (tool_ok, _dmg): (bool, u32) = evaluate_tool(
+        mut st,
+        marrow.LOCAL_PLAYER_ID,
+        true,
+        held_hash,
+        sid,
+        cls,
+        !cls.has(BC_NEEDS_TOOL),
+    )
+    if !tool_ok {
+        return (false, mirror_left)
     }
     let num_chops: u8 = if cls.has(BC_CHOPPED_LOG) {
         match lookup_record_stats(st, pos_key(dim, pos), true) {
@@ -1532,7 +2199,7 @@ priv fn should_show_chop_indicator(
     let must_leaves: bool = st.client_settings.trees_must_have_leaves
     let epoch: u64 = st.client_cache_epoch
     if st.tree_cache.lookup(dim, pos, sid, num_chops, must_leaves, epoch) is .Some(cached) {
-        return cached
+        return (cached, mirror_left)
     }
     let opts: DetectOptions = DetectOptions {
         must_have_leaves: must_leaves
@@ -1554,72 +2221,102 @@ priv fn should_show_chop_indicator(
         base_chops: sum.base_chops
         chops_needed: 0i32
     }
-    sum.is_proper
+    (sum.is_proper, mirror_left)
 }
 
-/// Renders `ClientSettingsScreen` (when open) or the crosshair `ChopIndicator` (when in-game).
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+/// Renders the crosshair `ChopIndicator` in `HUD_PHASE_POST_HUD` (strictly behind `Screen` blur,
+/// `ChatScreen`, and toasts, and hidden on F1 / screens / spectator / sneaking / non-trees).
+pub fn on_hud_phase() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Data } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else {
+        return
+    }
+    if ctx.phase != marrow.HUD_PHASE_POST_HUD {
+        return
+    }
     let .Some(lease) = claim_state() else { return }
     defer marrow.state_release<StateAnchor>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
 
-    let screen_open: bool = marrow.Ui.gui_screen_open()
-    let screen_id: u32 = marrow.Ui.gui_screen_id()
-    if screen_open {
-        sl[0u64].ui.last_indicator_visible = false
-        if screen_id != SETTINGS_SCREEN_ID.to_u32() {
-            return
-        }
-        sl[0u64].ui.open = true
-        sl[0u64].ui.seen_open = true
-        let is_creative: bool = match marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) {
-            .Some(v) => v.game_mode == marrow.GAME_MODE_CREATIVE,
-            .None => false,
-        }
-        let act: SettingsScreenAction = draw_settings_screen(
-            sl[0u64].ui.page,
-            is_creative,
-            sl[0u64].client_settings,
-            sl[0u64].client_permissions,
-            sl[0u64].cfg.client,
-        )
-        match act {
-            .None => {},
-            .RequestSetting { setting } => {
-                let one: [Setting; 1] = [setting]
-                send_settings_request(mut sl[0u64], .Request, one)
-            },
-            .ToggleIndicator => {
-                sl[0u64].cfg.client.show_chopping_indicators = !sl[0u64].cfg.client.show_chopping_indicators
-                save_client_prefs(sl[0u64].cfg.client)
-            },
-            .ToggleFeedback => {
-                sl[0u64].cfg.client.show_feedback_messages = !sl[0u64].cfg.client.show_feedback_messages
-                save_client_prefs(sl[0u64].cfg.client)
-            },
-            .ToggleTooltips => {
-                sl[0u64].cfg.client.show_tooltips = !sl[0u64].cfg.client.show_tooltips
-                save_client_prefs(sl[0u64].cfg.client)
-            },
-            .SetPage { page } => {
-                sl[0u64].ui.page = if page == 1u8 { 1u8 } else { 0u8 }
-            },
-            .Close => {
-                close_settings_screen(mut sl[0u64])
-            },
-        }
-        return
-    }
-
-    let show: bool = should_show_chop_indicator(mut sl[0u64])
+    let (show, mirror_left): (bool, bool) = evaluate_chop_indicator(mut sl[0u64])
     sl[0u64].ui.last_indicator_visible = show
+    sl[0u64].ui.last_indicator_mirrored = mirror_left
     if show {
-        // Left-handed mirroring awaits `PLAYER_FLAG_LEFT_HANDED` + `Ui.sprite_ex` (`TC-GAP-10`).
+        let (vw, vh): (f32, f32) = if ctx.gui_width > 0i32 && ctx.gui_height > 0i32 {
+            (ctx.gui_width.to_f32(), ctx.gui_height.to_f32())
+        } else {
+            marrow.Ui.viewport()
+        }
         draw_chop_indicator(
             sl[0u64].hashes,
+            vw,
+            vh,
             sl[0u64].cfg.client.indicator_x_offset,
             sl[0u64].cfg.client.indicator_y_offset,
-            false,
+            mirror_left,
         )
+    }
+}
+
+/// Renders `ClientSettingsScreen` when our local `MarrowScreen` is active and not suspended.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Net, marrow.Save } {
+    if !marrow.Ui.gui_screen_open()
+        || marrow.Ui.gui_screen_id() != SETTINGS_SCREEN_ID.to_u32()
+        || marrow.Ui.is_screen_suspended()
+    {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    sl[0u64].ui.last_indicator_visible = false
+    sl[0u64].ui.open = true
+    sl[0u64].ui.seen_open = true
+    let is_creative: bool = match marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) {
+        .Some(v) => v.game_mode == marrow.GAME_MODE_CREATIVE,
+        .None => false,
+    }
+    let act: SettingsScreenAction = draw_settings_screen(
+        sl[0u64].ui.page,
+        is_creative,
+        sl[0u64].client_settings,
+        sl[0u64].client_permissions,
+        sl[0u64].cfg.client,
+    )
+    match act {
+        .None => {},
+        .RequestSetting { setting } => {
+            let one: [Setting; 1] = [setting]
+            send_settings_request(mut sl[0u64], .Request, one)
+            // `SCREEN_FLAG_PAUSE` pauses the integrated server while this screen is open,
+            // so mirror permitted toggles immediately; `ServerConfirmSettingsPacket` stays
+            // authoritative and reverts (with feedback) if the server denies the request.
+            if sl[0u64].client_permissions.is_permitted(setting.field, setting.value) {
+                let _: bool = sl[0u64].client_settings.set_setting(setting)
+                let fi: u64 = field_to_u8(setting.field).to_u64()
+                if fi < 4u64 && sl[0u64].pending_gui_confirms[fi] < 255u8 {
+                    sl[0u64].pending_gui_confirms[fi] = sl[0u64].pending_gui_confirms[fi] + 1u8
+                }
+                sl[0u64].tree_cache.invalidate()
+            }
+        },
+        .ToggleIndicator => {
+            sl[0u64].cfg.client.show_chopping_indicators = !sl[0u64].cfg.client.show_chopping_indicators
+            save_client_prefs(sl[0u64].cfg.client)
+        },
+        .ToggleFeedback => {
+            sl[0u64].cfg.client.show_feedback_messages = !sl[0u64].cfg.client.show_feedback_messages
+            save_client_prefs(sl[0u64].cfg.client)
+        },
+        .ToggleTooltips => {
+            sl[0u64].cfg.client.show_tooltips = !sl[0u64].cfg.client.show_tooltips
+            save_client_prefs(sl[0u64].cfg.client)
+        },
+        .SetPage { page } => {
+            sl[0u64].ui.page = if page == 1u8 { 1u8 } else { 0u8 }
+        },
+        .Close => {
+            close_settings_screen(mut sl[0u64])
+        },
     }
 }
