@@ -84,6 +84,8 @@ pub struct ClientUiState {
     pub page: u8
     /// True when the last rendered HUD frame drew the chopping indicator (for diagnostics/tests).
     pub last_indicator_visible: bool
+    /// True when the last rendered chopping indicator was mirrored for a left-handed player.
+    pub last_indicator_mirrored: bool
 }
 
 /// Creates a closed default `ClientUiState`.
@@ -95,6 +97,7 @@ pub fn ClientUiState.new() -> ClientUiState {
         open_ack_ticks: 0u8
         page: 0u8
         last_indicator_visible: false
+        last_indicator_mirrored: false
     }
 }
 
@@ -106,6 +109,7 @@ pub fn ui_clear_screen(mut ui: ClientUiState) {
     ui.open_ack_ticks = 0u8
     ui.page = 0u8
     ui.last_indicator_visible = false
+    ui.last_indicator_mirrored = false
 }
 
 /// Action emitted by rendering one frame of `ClientSettingsScreen`.
@@ -294,29 +298,32 @@ priv fn draw_fallback_axe(dst: marrow.Rect, mirror: bool) needs { marrow.Ui } {
     gui_fill(marrow.rect(bx + 1.0f32, oy + 3.0f32, 2.0f32, 1.0f32), GUI_AXE_HEAD_RGBA)
 }
 
-/// Renders the 20x20 crosshair `ChopIndicator` at `(x_offset, y_offset)` with zero heap allocations.
+/// Renders the 20x20 crosshair `ChopIndicator` inside `HOOK_HUD_PHASE` (or `HOOK_HUD_2D`),
+/// mirroring horizontally via `Ui.sprite_ex(..., SPRITE_FLIP_X)` when `mirror_left_hand` is `true`.
 ///
 /// Draws a 1 px dark drop shadow underneath for contrast on both bright sky and dark bark
-/// until inverse-color crosshair blending (`TC-GAP-10`) lands in Marrow core.
+/// (Marrow's `PIPE_UI48` does not expose a `ONE_MINUS_DST_COLOR` invert-blend pipeline).
 pub fn draw_chop_indicator(
     hashes: CachedHashes,
+    raw_vw: f32,
+    raw_vh: f32,
     x_offset: i32,
     y_offset: i32,
     mirror_left_hand: bool,
 ) needs { marrow.Ui } {
-    let (raw_vw, raw_vh): (f32, f32) = marrow.Ui.viewport()
     if !std.f32.is_finite(raw_vw) || !std.f32.is_finite(raw_vh) || !(raw_vw > 0.0f32) || !(raw_vh > 0.0f32) {
         return
     }
     let dst: marrow.Rect = compute_indicator_rect(raw_vw, raw_vh, x_offset, y_offset, mirror_left_hand)
     let shadow: marrow.Rect = marrow.rect(dst.x + 1.0f32, dst.y + 1.0f32, dst.w, dst.h)
     let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, INDICATOR_SIZE, INDICATOR_SIZE)
-    if marrow.Ui.sprite(hashes.sprite_chop_indicator, src, shadow, GUI_INDICATOR_SHADOW_RGBA) {
-        let _: bool = marrow.Ui.sprite(hashes.sprite_chop_indicator, src, dst, GUI_INDICATOR_TINT_RGBA)
+    let xform: u8 = if mirror_left_hand { marrow.SPRITE_FLIP_X } else { marrow.SPRITE_ROT_0 }
+    if marrow.Ui.sprite_ex(hashes.sprite_chop_indicator, src, shadow, GUI_INDICATOR_SHADOW_RGBA, xform) {
+        let _: bool = marrow.Ui.sprite_ex(hashes.sprite_chop_indicator, src, dst, GUI_INDICATOR_TINT_RGBA, xform)
         return
     }
-    if marrow.Ui.sprite(hashes.sprite_chop_indicator_path, src, shadow, GUI_INDICATOR_SHADOW_RGBA) {
-        let _: bool = marrow.Ui.sprite(hashes.sprite_chop_indicator_path, src, dst, GUI_INDICATOR_TINT_RGBA)
+    if marrow.Ui.sprite_ex(hashes.sprite_chop_indicator_path, src, shadow, GUI_INDICATOR_SHADOW_RGBA, xform) {
+        let _: bool = marrow.Ui.sprite_ex(hashes.sprite_chop_indicator_path, src, dst, GUI_INDICATOR_TINT_RGBA, xform)
         return
     }
     draw_fallback_axe(dst, mirror_left_hand)

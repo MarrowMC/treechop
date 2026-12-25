@@ -25,6 +25,12 @@ pub const SOUND_CHOP_WOOD_SUBTITLE: str = "treechop.subtitles.block_chopped"
 pub const THWACK_VOLUME: f32 = 0.3f32
 /// Upstream `ChopUtil.thwack` playback pitch.
 pub const THWACK_PITCH: f32 = 1.0f32
+/// Number of `BlockParticleOption` wood-chip particles spawned on each non-felling chop.
+pub const THWACK_PARTICLE_COUNT: u32 = 24u32
+/// Upstream `ChoppedLogBlock.getDestroyProgress` cap (`0.35f`).
+pub const MAX_DESTROY_PROGRESS: f32 = 0.35f32
+/// Maximum `Gpu.set_block_materials` updates flushed per client tick.
+pub const MATERIAL_SYNC_PER_TICK: u64 = 256u64
 
 /// GUI sprite ID for the 20x20 crosshair chopping indicator.
 pub const SPRITE_CHOP_INDICATOR: str = "treechop:widget/chop_indicator"
@@ -365,6 +371,22 @@ pub struct CachedHashes {
     pub tag_logs: u64
     /// `xxh64("minecraft:leaves", 0)`.
     pub tag_leaves: u64
+    /// `xxh64("treechop", 0)` for `SCREEN_EVENT_OPEN_CONFIG`.
+    pub mod_id_hash: u64
+    /// `xxh64("treechop:toggle_chopping", 0)`.
+    pub kb_toggle_chopping: u64
+    /// `xxh64("treechop:cycle_sneak_behavior", 0)`.
+    pub kb_cycle_sneak: u64
+    /// `xxh64("treechop:open_settings_overlay", 0)`.
+    pub kb_open_settings: u64
+    /// `xxh64("minecraft:block", 0)` particle type hash.
+    pub particle_block: u64
+    /// `xxh64("minecraft:block/stripped_oak_log", 0)` base side sprite slot.
+    pub mat_side_sprite: u64
+    /// `xxh64("minecraft:block/stripped_oak_log_top", 0)` base end sprite slot.
+    pub mat_end_sprite: u64
+    /// `xxh64("treechop:block/interior_{d,u,n,s,w,e}", 0)` closed-side interior cap sprite slots.
+    pub mat_interior: [u64; 6]
 }
 
 /// Computes all `CachedHashes` once at state initialization.
@@ -383,5 +405,20 @@ pub fn cached_hashes_new() -> CachedHashes {
         tag_axes: marrow.channel_hash("minecraft:axes")
         tag_logs: marrow.channel_hash("minecraft:logs")
         tag_leaves: marrow.channel_hash("minecraft:leaves")
+        mod_id_hash: marrow.channel_hash(MOD_ID)
+        kb_toggle_chopping: content.id_hash(MOD_ID, KEYBIND_TOGGLE_CHOPPING)
+        kb_cycle_sneak: content.id_hash(MOD_ID, KEYBIND_CYCLE_SNEAK)
+        kb_open_settings: content.id_hash(MOD_ID, KEYBIND_OPEN_SETTINGS)
+        particle_block: marrow.channel_hash("minecraft:block")
+        mat_side_sprite: marrow.channel_hash("minecraft:block/stripped_oak_log")
+        mat_end_sprite: marrow.channel_hash("minecraft:block/stripped_oak_log_top")
+        mat_interior: [
+            marrow.channel_hash("treechop:block/interior_d"),
+            marrow.channel_hash("treechop:block/interior_u"),
+            marrow.channel_hash("treechop:block/interior_n"),
+            marrow.channel_hash("treechop:block/interior_s"),
+            marrow.channel_hash("treechop:block/interior_w"),
+            marrow.channel_hash("treechop:block/interior_e"),
+        ]
     }
 }

@@ -4,6 +4,12 @@
   "textures": {
     "particle": "minecraft:block/stripped_oak_log",
     "side": "minecraft:block/stripped_oak_log",
-    "end": "minecraft:block/stripped_oak_log_top"
+    "end": "minecraft:block/stripped_oak_log_top",
+    "int_d": "treechop:block/interior_d",
+    "int_u": "treechop:block/interior_u",
+    "int_n": "treechop:block/interior_n",
+    "int_s": "treechop:block/interior_s",
+    "int_w": "treechop:block/interior_w",
+    "int_e": "treechop:block/interior_e"
   }
 }
