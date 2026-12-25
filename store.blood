@@ -195,7 +195,7 @@ pub struct ChoppedLogRecord {
     pub waterlogged: bool
 }
 
-/// Clones a `ChoppedLogRecord` explicitly (Blood `0.0.22` has no `@derive(Clone)`).
+/// Clones a `ChoppedLogRecord` explicitly (Blood `0.0.23` has no `@derive(Clone)`).
 pub fn clone_chopped_record(r: ChoppedLogRecord) -> ChoppedLogRecord {
     ChoppedLogRecord {
         pos: r.pos
