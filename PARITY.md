@@ -5,7 +5,7 @@
 - **Upstream:** `https://github.com/hammertater/treechop` (MIT, `Copyright (c) 2020 hammertater`)
 - **Pinned upstream ref:** branch `1.21.4`, version `0.19.4` (plus `ja_jp` and mono chop sounds), commit `c4b3ea4076a1eec89b6b38aeeed2223843515c0e`
 - **Target Minecraft:** `26.4.1` (standalone vanilla, JDK 25 FFM, `com.marrow.mc264`)
-- **Verified Marrow snapshot:** `snap-40b25370` (`marrow 0.3.8` / `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
+- **Verified Marrow snapshot:** Marrow `v0.3.22` (`sdk: "^0.3.16"` for `SPRITE_BLEND_INVERT`; prior live E2E baseline `snap-40b25370` / `v0.3.9`)
 - **Overall status:** **`100%` (`0` `todo`, `0` `blocked`, `0` stubs)**
 
 Note on upstream `0.19.4` vs older `0.18.x`: upstream `0.19.2` intentionally removed the separate `felling` toggle, `toggle_felling` keybind, `felling_options` UI row, and `SneakBehavior.INVERT_FELLING` (leaving only unused legacy keys in `lang/*.json`, which are preserved verbatim). All counts below match the exact pinned `0.19.4` source.
@@ -20,7 +20,7 @@ Note on upstream `0.19.4` vs older `0.18.x`: upstream `0.19.2` intentionally rem
 | 4. Recipes | 0 | 1 | 0 | 0 |
 | 5. Data (tags, loot tables, loot conditions) | 9 tags, 2 loot tables, 2 conditions | 10 | 0 | 3 (core ABI boundary) |
 | 6. Entities, effects, fluids, particles | 0 custom (2 vanilla FX sites) | 2 | 0 | 0 |
-| 7. GUIs, HUDs, tooltips | 1 screen (2 pages), 1 HUD (8 items) | 7 | 0 | 1 (core ABI boundary) |
+| 7. GUIs, HUDs, tooltips | 1 screen (2 pages), 1 HUD (8 items) | 8 | 0 | 0 |
 | 8. Keybinds | 3 | 3 | 0 | 0 |
 | 9. Commands | 1 root (2 subcommands + Brigadier) | 3 | 0 | 0 |
 | 10. Config options | 39 common + 10 client (+11 Forge-only) | 49 | 0 | 11 (external loader) |
@@ -46,7 +46,7 @@ Note on upstream `0.19.4` vs older `0.18.x`: upstream `0.19.2` intentionally rem
 | `getDestroyProgress` cap & imitation | `min(0.35f, original.getDestroyProgress(...))` | `WorldWrite.set_block_imitate(..., orig_sid, 0.35f32, IMITATE_DESTROY_PROGRESS)` (#642), restored on reload | `done` |
 | Occlusion & skylight | `noOcclusion`, skylight propagation, interior stripped caps | `BLK_SUB_BOX_SHAPE` + `MBLX_PROPAGATES_SKYLIGHT` + `interior_{d,u,n,s,w,e}` cutout caps retextured via `Gpu.set_block_materials` | `done` |
 | `getDrops` (real `originalState` loot) | `Block.getDrops(originalState, ...)` when `dropLootForChoppedBlocks` | `WorldWrite.drop_block_loot` (#543, #612) with `orig_sid`, `DROP_LOOT_SPAWN_AFTER_BREAK | DROP_LOOT_DROP_XP | DROP_LOOT_CHECK_MAY_INTERACT` | `done` |
-| `BlockImitator` / `getCloneItemStack` | Pick-block returns `originalState` (fallback `oak_log`) | `WorldWrite.set_block_imitate(..., IMITATE_CLONE_ITEM)` (#642) + `MBLX` fallback `clone_item_hash = minecraft:oak_log` (secondary `IMITATE_{SOUND,DROPS,PHYSICS,LIGHT}` handled directly via `BlockSound.Wood`/`chop_wood`, `drop_block_loot`, `MSH2`; remote-client imitate prediction & secondary flags are documented core ABI boundaries) | `done` |
+| `BlockImitator` / `getCloneItemStack` | Pick-block returns `originalState` (fallback `oak_log`) | `WorldWrite.set_block_imitate(..., IMITATE_CLONE_ITEM)` (#642) + `MBLX` fallback `clone_item_hash = minecraft:oak_log` (Marrow supports `IMITATE_FLAGS_MASK = 0x3FF`, including `IMITATE_SHAPE`, `IMITATE_COLLISION_SHAPE`, `IMITATE_EMPTY_OUTLINE`, `IMITATE_EXPLOSION_RESISTANCE`, `IMITATE_REDSTONE`, `IMITATE_CLONE_GHOST_SUFFIX`, `IMITATE_LIGHT`, and `IMITATE_FRICTION`, plus remote-client sync via `MBS1_IMITATE_SET`; only `IMITATE_SOUND` and `IMITATE_DROPS` are absent and are handled directly via `BlockSound.Wood`/`chop_wood` and `drop_block_loot`) | `done` |
 
 ## 2. Items (0)
 
@@ -100,7 +100,7 @@ Note on upstream `0.19.4` vs older `0.18.x`: upstream `0.19.2` intentionally rem
 | Hover tooltips | Gated by `showTooltips`; localized `.on`/`.off` + sneak tooltip | `kit_vanilla.mc_tooltip_sdk` (truthful sneak polarity; appends red missing-permission line when locked) | `done` |
 | `ChopIndicator` visibility, phase & offset | Crosshair HUD, hidden on F1/screen/spectator/sneak/non-tree, offset `(xOffset, yOffset)` | `on_hud_phase` (`HUD_PHASE_POST_HUD`, #499) + `ClientTreeCache` (behind `Screen` blur, chat, and toasts) | `done` |
 | `ChopIndicator` left-hand mirror | Mirrors to `-xOffset` when `HumanoidArm.LEFT` | `PLAYER_FLAG_LEFT_HANDED` (#642) + `HudBarsInfo.main_arm` + `Ui.sprite_ex(..., SPRITE_FLIP_X)` (#499) | `done` |
-| `ChopIndicator` inverse-color blend | `RenderType::crosshair` (`ONE_MINUS_DST_COLOR`) | Crisp 1 px dark drop shadow; `PIPE_UI48` invert-blend pipeline deferred in core | `n/a (core ABI boundary, documented)` |
+| `ChopIndicator` inverse-color blend | `RenderType::crosshair` (`ONE_MINUS_DST_COLOR`) | `Ui.sprite_ex(..., SPRITE_BLEND_INVERT)` inside `on_hud_phase` (`GuiPipeline.CROSSHAIR`, composed with `SPRITE_FLIP_X` when left-handed; no 1 px shadow fallback) | `done` |
 | Hotkey feedback chat messages | `§7[HT's TreeChop] §f<field> <value>` (+ `§c(<missing_permissions>)`) | `i18n.blood` + `Ui.add_client_message(msg, CLIENT_MSG_SYSTEM)` (#499) | `done` |
 | `ClientSettingsScreen.isPauseScreen()` & isolation | Returns `true` in singleplayer; no ghost screen | `Ui.open_local_screen_ex(..., SCREEN_FLAG_PAUSE)` (#608); session-only `ClientUiState` cleared on load/shutdown | `done` |
 
