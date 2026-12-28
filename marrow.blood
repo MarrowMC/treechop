@@ -3,7 +3,7 @@
 Mod {
     id: "treechop"
     name: "HT's TreeChop (Unofficial Marrow Port)"
-    version: "0.0.2"
+    version: "0.0.3"
     description: "Chop trees down progressively by whittling their trunks, with multi-wood stripped textures, smart canopy separation, and per-player synced settings. Unofficial Marrow port of hammertater/treechop (0.19.4)."
     side: .Both
     sdk: "^0.3.16"
