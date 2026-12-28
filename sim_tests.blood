@@ -851,3 +851,68 @@ test "sim_player_join_leave_2x2_interior_bark_mushroom_and_locked_gui" {
     }
     marrow.sim_close(move sim)
 }
+
+@derive(Copy)
+priv struct TcSpriteCall {
+    priv key: u64
+    priv dst_x: f32
+    priv dst_y: f32
+    priv transform: u8
+}
+
+priv layer TcSpySpriteUi(
+    calls: std.sync.Shared<std.sync.Mutex<Vec<TcSpriteCall>>>,
+    accept_key: u64,
+): marrow.Ui needs { marrow.Ui } {
+    fn sprite_ex(sprite_key: u64, _src: marrow.Rect, dst: marrow.Rect, _tint: u32, transform: u8) -> bool {
+        if sprite_key == accept_key {
+            std.sync.Shared.with_mutex<Vec<TcSpriteCall>, ()>(calls, |mut v: Vec<TcSpriteCall>| {
+                v.push(TcSpriteCall { key: sprite_key, dst_x: dst.x, dst_y: dst.y, transform: transform })
+            })
+            return true
+        }
+        false
+    }
+    ..
+}
+
+test "issue_6_chop_indicator_uses_sprite_blend_invert_without_shadow" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let calls = std.sync.Shared.new_mutex<Vec<TcSpriteCall>>(Vec.new<TcSpriteCall>())
+    defer std.sync.Shared.release_mutex(move calls)
+    let hashes: CachedHashes = cached_hashes_new()
+
+    provide { marrow.SimHost(sim) } {
+        let ctx: marrow.HudPhaseContext = marrow.hud_phase_context_empty(marrow.HUD_PHASE_POST_HUD)
+        marrow.sim_set_hud_phase_context(sim, .Some(ctx))
+
+        // Right-handed: single sprite_ex call with SPRITE_BLEND_INVERT (no 1 px shadow pass).
+        provide { TcSpySpriteUi(calls, hashes.sprite_chop_indicator) } {
+            draw_chop_indicator(hashes, 640.0f32, 360.0f32, 16i32, 0i32, false)
+        }
+        let r_dst: marrow.Rect = compute_indicator_rect(640.0f32, 360.0f32, 16i32, 0i32, false)
+        let r_calls: Vec<TcSpriteCall> = std.sync.Shared.with_mutex<Vec<TcSpriteCall>, Vec<TcSpriteCall>>(calls, |mut v: Vec<TcSpriteCall>| -> Vec<TcSpriteCall> {
+            std.mem.replace(mut v, Vec.new<TcSpriteCall>())
+        })
+        assert r_calls.len() == 1u64
+        assert r_calls[0u64].key == hashes.sprite_chop_indicator
+        assert r_calls[0u64].dst_x == r_dst.x && r_calls[0u64].dst_y == r_dst.y
+        assert r_calls[0u64].transform == marrow.SPRITE_BLEND_INVERT
+
+        // Left-handed (fallback path key): single sprite_ex call with SPRITE_BLEND_INVERT | SPRITE_FLIP_X.
+        provide { TcSpySpriteUi(calls, hashes.sprite_chop_indicator_path) } {
+            draw_chop_indicator(hashes, 640.0f32, 360.0f32, 16i32, 0i32, true)
+        }
+        let l_dst: marrow.Rect = compute_indicator_rect(640.0f32, 360.0f32, 16i32, 0i32, true)
+        let l_calls: Vec<TcSpriteCall> = std.sync.Shared.with_mutex<Vec<TcSpriteCall>, Vec<TcSpriteCall>>(calls, |mut v: Vec<TcSpriteCall>| -> Vec<TcSpriteCall> {
+            std.mem.replace(mut v, Vec.new<TcSpriteCall>())
+        })
+        assert l_calls.len() == 1u64
+        assert l_calls[0u64].key == hashes.sprite_chop_indicator_path
+        assert l_calls[0u64].dst_x == l_dst.x && l_calls[0u64].dst_y == l_dst.y
+        assert l_calls[0u64].transform == (marrow.SPRITE_BLEND_INVERT | marrow.SPRITE_FLIP_X)
+
+        marrow.sim_set_hud_phase_context(sim, .None)
+    }
+}

@@ -298,11 +298,12 @@ priv fn draw_fallback_axe(dst: marrow.Rect, mirror: bool) needs { marrow.Ui } {
     gui_fill(marrow.rect(bx + 1.0f32, oy + 3.0f32, 2.0f32, 1.0f32), GUI_AXE_HEAD_RGBA)
 }
 
-/// Renders the 20x20 crosshair `ChopIndicator` inside `HOOK_HUD_PHASE` (or `HOOK_HUD_2D`),
-/// mirroring horizontally via `Ui.sprite_ex(..., SPRITE_FLIP_X)` when `mirror_left_hand` is `true`.
+/// Renders the 20x20 crosshair `ChopIndicator` inside `HOOK_HUD_PHASE` using Minecraft's
+/// inverting crosshair pipeline (`marrow.SPRITE_BLEND_INVERT`), composed with `SPRITE_FLIP_X`
+/// when `mirror_left_hand` is `true`.
 ///
-/// Draws a 1 px dark drop shadow underneath for contrast on both bright sky and dark bark
-/// (Marrow's `PIPE_UI48` does not expose a `ONE_MINUS_DST_COLOR` invert-blend pipeline).
+/// Note: `SPRITE_BLEND_INVERT` is only accepted inside `HOOK_HUD_PHASE` (where `on_hud_phase`
+/// calls this function); if neither sprite key resolves, falls back to `draw_fallback_axe`.
 pub fn draw_chop_indicator(
     hashes: CachedHashes,
     raw_vw: f32,
@@ -315,15 +316,12 @@ pub fn draw_chop_indicator(
         return
     }
     let dst: marrow.Rect = compute_indicator_rect(raw_vw, raw_vh, x_offset, y_offset, mirror_left_hand)
-    let shadow: marrow.Rect = marrow.rect(dst.x + 1.0f32, dst.y + 1.0f32, dst.w, dst.h)
     let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, INDICATOR_SIZE, INDICATOR_SIZE)
-    let xform: u8 = if mirror_left_hand { marrow.SPRITE_FLIP_X } else { marrow.SPRITE_ROT_0 }
-    if marrow.Ui.sprite_ex(hashes.sprite_chop_indicator, src, shadow, GUI_INDICATOR_SHADOW_RGBA, xform) {
-        let _: bool = marrow.Ui.sprite_ex(hashes.sprite_chop_indicator, src, dst, GUI_INDICATOR_TINT_RGBA, xform)
+    let xform: u8 = marrow.SPRITE_BLEND_INVERT | (if mirror_left_hand { marrow.SPRITE_FLIP_X } else { marrow.SPRITE_ROT_0 })
+    if marrow.Ui.sprite_ex(hashes.sprite_chop_indicator, src, dst, GUI_INDICATOR_TINT_RGBA, xform) {
         return
     }
-    if marrow.Ui.sprite_ex(hashes.sprite_chop_indicator_path, src, shadow, GUI_INDICATOR_SHADOW_RGBA, xform) {
-        let _: bool = marrow.Ui.sprite_ex(hashes.sprite_chop_indicator_path, src, dst, GUI_INDICATOR_TINT_RGBA, xform)
+    if marrow.Ui.sprite_ex(hashes.sprite_chop_indicator_path, src, dst, GUI_INDICATOR_TINT_RGBA, xform) {
         return
     }
     draw_fallback_axe(dst, mirror_left_hand)
