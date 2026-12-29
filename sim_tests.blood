@@ -675,6 +675,7 @@ test "sim_hud_phase_left_hand_keybinds_open_config_and_settings_screen" {
         marrow.sim_advance_frame(sim)
         marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
         on_input()
+        marrow.sim_advance_frame(sim)
         assert !marrow.Ui.gui_screen_open()
 
         // Mod Menu `SCREEN_EVENT_OPEN_CONFIG` opens `ClientSettingsScreen` over a menu (and ignores other mods).
