@@ -22,6 +22,8 @@ Mod {
         Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/treechop" },
     ]
     has_config_screen: true
+    has_services: true
+    provides: ["treechop.theoneprobe.v1"]
     include_c_tags: true
     namespaces: ["treechop"]
     caps: [.Render, .WorldRead, .WorldWrite, .Save, .Hud, .Input, .Assets, .Net]
@@ -87,4 +89,5 @@ Mod {
         },
     ]
     deps: []
+    optional_deps: ["theoneprobe"]
 }

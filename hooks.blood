@@ -102,6 +102,8 @@ pub struct LiveState {
     pub rejected_c2s: u64
     /// Total client-side `destroyBlock` predictions vetoed by `on_client_block_break`.
     pub client_vetoed_breaks: u64
+    /// True once `treechop.theoneprobe.v1` is registered with `theoneprobe.api.v1`.
+    pub top_registered: bool
 }
 
 /// Thin 8-byte anchor stored in `marrow.StateLease`.
@@ -155,6 +157,7 @@ pub fn live_state_new(seed: u64) -> LiveState {
         last_leaf_effects: 0u64
         rejected_c2s: 0u64
         client_vetoed_breaks: 0u64
+        top_registered: false
     }
 }
 
@@ -1400,6 +1403,45 @@ priv fn poll_client_keybinds(mut st: LiveState) needs { marrow.Input, marrow.Ui,
 // Public Marrow hooks (19 total)
 // ---------------------------------------------------------------------------
 
+priv fn resolve_player_settings(st: LiveState, player_id: u32) -> ChopSettings needs { marrow.WorldRead } {
+    if player_id == 0u32 {
+        return fake_player_settings(st.cfg.common)
+    }
+    let uuid: Uuid128 = resolve_player_uuid(player_id)
+    let defs: ChopSettings = default_settings_for_permissions(st.cfg.common.permissions)
+    if !uuid_is_nil(uuid) {
+        match store_find_player(st.store, uuid) {
+            .Some(pi) => st.store.players[pi].data.settings,
+            .None => defs,
+        }
+    } else {
+        defs
+    }
+}
+
+/// Cross-mod synchronous service handler for `treechop.theoneprobe.v1` (`has_services: true`).
+pub fn on_service_call(
+    caller_slot: u32,
+    caller_caps: u64,
+    service_hash: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core, marrow.WorldRead, marrow.Data, marrow.Assets } {
+    let _: u32 = caller_slot
+    if service_hash != top_provider_service_hash() || op != TOP_CB_BLOCK_INFO {
+        return Vec.new<u8>()
+    }
+    if (caller_caps & marrow.CALLER_CAP_WORLD_READ) == 0u64 {
+        return Vec.new<u8>()
+    }
+    let .Some(lease) = claim_state() else {
+        return Vec.new<u8>()
+    }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    top_handle_block_info(mut sl[0u64], req)
+}
+
 /// Initializes `treechop` state and loads configuration.
 pub fn on_init() needs { marrow.Core, marrow.Save } {
     let .Some(lease) = claim_state() else { return }
@@ -1410,6 +1452,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
     sl[0u64].client_settings = sl[0u64].cfg.client.to_chop_settings()
     sl[0u64].client_permissions = sl[0u64].cfg.common.permissions
     ui_clear_screen(mut sl[0u64].ui)
+    top_try_register(mut sl[0u64])
     log_info(sl[0u64], "[treechop] init ready (unofficial Marrow port of HT's TreeChop 0.19.4)")
 }
 
@@ -1417,6 +1460,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
 pub fn on_shutdown() needs { marrow.Core } {
     if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        top_try_unregister(mut sl[0u64])
         ui_clear_screen(mut sl[0u64].ui)
         sl[0u64].fell_queue.clear()
         sl[0u64].client_applied_materials.clear()
@@ -1491,6 +1535,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
     sl[0u64].server_imitate_dirty = !sl[0u64].store.logs.is_empty()
     sl[0u64].client_materials_dirty = !sl[0u64].client_logs.is_empty()
     sl[0u64].dirty = false
+    top_try_register(mut sl[0u64])
 }
 
 /// Persists chopped logs and per-player settings to the world save blob.
@@ -1833,20 +1878,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let is_sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
     let can_harvest: bool = marrow.event_can_harvest(ev)
 
-    let settings: ChopSettings = if ev.player_id == 0u32 {
-        fake_player_settings(sl[0u64].cfg.common)
-    } else {
-        let uuid: Uuid128 = resolve_player_uuid(ev.player_id)
-        let defs: ChopSettings = default_settings_for_permissions(sl[0u64].cfg.common.permissions)
-        if !uuid_is_nil(uuid) {
-            match store_find_player(sl[0u64].store, uuid) {
-                .Some(pi) => sl[0u64].store.players[pi].data.settings,
-                .None => defs,
-            }
-        } else {
-            defs
-        }
-    }
+    let settings: ChopSettings = resolve_player_settings(sl[0u64], ev.player_id)
 
     let wants: bool = player_wants_to_chop(sl[0u64].cfg.common.enabled, is_creative, is_sneaking, settings)
     let cur_sid: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
