@@ -175,7 +175,7 @@ Note on upstream `0.19.4` vs older `0.18.x`: upstream `0.19.2` intentionally rem
 | `NoChopOnRightClick` & `NoChopRecursion` | Per-player same-tick guards | `hooks.blood` (`PlayerTickStamp`) | `done` |
 | `CarryOn` block blacklist tag | `carryon:block_blacklist` | `data/carryon/tags/block/block_blacklist.json` | `done` |
 | `ModMenu` config-screen entrypoint & metadata | `compat/ModMenu.java` | `MCAT` metadata + `icon.png` + `has_config_screen: true` + `on_screen_lifecycle` (`SCREEN_EVENT_OPEN_CONFIG`, #608) | `done` |
-| `TheOneProbe` / `WailaUtil` summary helper | `WailaUtil` | `TreeInfoSummary` + `tree_info_from_summary` + `set_block_imitate` clone item (Jade/WTHIT are external-loader mods) | `done` |
+| `TheOneProbe` / `WailaUtil` block info provider | `WailaUtil` / `TheOneProbe` | Optional `theoneprobe.api.v1` `PROVIDER_KIND_BLOCK_INFO` (`CB_BLOCK_INFO`) via `top.blood` (`provides: ["treechop.theoneprobe.v1"]`, `optional_deps: ["theoneprobe"]`), reusing `TreeInfoSummary` + `tree_info_from_summary` + `treechop.waila.x_out_of_y_chops` (plus log count in extended/debug mode) and `set_block_imitate` clone item (Jade/WTHIT are external-loader mods) | `done` |
 | `ProjectMMO`, `SilentGear`, `TinkersConstruct`, `MultiMine`, `Apotheosis`, `Terraformers` | Forge/Fabric third-party mods | Not on Marrow; no Forge/Fabric shims | `n/a` |
 
 ## 16. Core Gameplay Loop, Security, and Conservation Invariants

@@ -1,0 +1,288 @@
+namespace treechop
+
+// Optional cross-mod block info provider for The One Probe (`theoneprobe.api.v1`)
+// over Marrow's synchronous `Core.service_*` bus. Zero hard dependency: when
+// `theoneprobe` is absent, registration is a single `service_exists` no-op.
+
+/// Canonical `provides` token exposed by `MarrowMC/theoneprobe`.
+pub const TOP_API_SERVICE_ID: str = "theoneprobe.api.v1"
+/// Canonical `provides` token declared by `treechop` for TOP callbacks.
+pub const TOP_PROVIDER_SERVICE_ID: str = "treechop.theoneprobe.v1"
+/// Supported `theoneprobe.api.v1` wire version.
+pub const TOP_API_VERSION: u16 = 1u16
+
+/// `theoneprobe.api.v1` inbound opcode: register or update a provider (`16` B req -> `4` B resp).
+pub const TOP_OP_REGISTER_PROVIDER: u16 = 2u16
+/// `theoneprobe.api.v1` inbound opcode: unregister a provider (`8` B req -> `4` B resp).
+pub const TOP_OP_UNREGISTER_PROVIDER: u16 = 3u16
+/// `theoneprobe.api.v1` provider kind bit for `IProbeInfoProvider`.
+pub const TOP_PROVIDER_KIND_BLOCK_INFO: u16 = 1u16 << 0u16
+/// `theoneprobe.api.v1` outbound callback opcode for `IProbeInfoProvider` (`64` B req).
+pub const TOP_CB_BLOCK_INFO: u16 = 102u16
+/// `theoneprobe.api.v1` status byte for success.
+pub const TOP_STATUS_OK: u8 = 0u8
+
+/// Exact byte length of `OP_REGISTER_PROVIDER` request.
+pub const TOP_REGISTER_REQ_BYTES: u64 = 16u64
+/// Exact byte length of `OP_UNREGISTER_PROVIDER` request.
+pub const TOP_UNREGISTER_REQ_BYTES: u64 = 8u64
+/// Exact byte length of standard `theoneprobe.api.v1` status response.
+pub const TOP_STATUS_RESP_BYTES: u64 = 4u64
+/// Exact byte length of a `CB_BLOCK_INFO` callback request.
+pub const TOP_BLOCK_REQ_BYTES: u64 = 64u64
+/// Maximum accepted `CB_BLOCK_INFO` reply length (`16 KiB`).
+pub const TOP_MAX_REPLY_BYTES: u64 = 16_384u64
+/// Maximum UTF-8 byte length of one `ProbeInfo` text element.
+pub const TOP_MAX_ELEMENT_STR_BYTES: u64 = 512u64
+
+/// `ProbeMode.Normal` wire byte.
+pub const TOP_MODE_NORMAL: u8 = 0u8
+/// `ProbeMode.Extended` wire byte.
+pub const TOP_MODE_EXTENDED: u8 = 1u8
+/// `ProbeMode.Debug` wire byte.
+pub const TOP_MODE_DEBUG: u8 = 2u8
+
+priv const TOP_NODE_NONE: u32 = 0xFFFF_FFFFu32
+priv const TOP_ELEM_VERTICAL: u8 = 0u8
+priv const TOP_ELEM_TEXT: u8 = 2u8
+priv const TOP_ALIGN_TOP_LEFT: u8 = 0u8
+priv const TOP_VERTICAL_SPACING: i32 = 2i32
+priv const TOP_MAX_COORD_XZ: i32 = 30_000_000i32
+priv const TOP_MAX_COORD_Y: i32 = 2048i32
+
+/// Decoded `theoneprobe.api.v1` `CB_BLOCK_INFO` request header.
+@derive(Copy, Eq)
+pub struct TopBlockReq {
+    /// Requested probe mode (`0` normal, `1` extended, `2` debug).
+    pub mode: u8
+    /// Hit block face (`0..=5`, or `prim.FACE_NONE`).
+    pub face: u8
+    /// Probing player ID (`0` when absent / fake player).
+    pub player_id: u32
+    /// Target dimension ID.
+    pub dim: i32
+    /// Target block X.
+    pub x: i32
+    /// Target block Y.
+    pub y: i32
+    /// Target block Z.
+    pub z: i32
+    /// Caller-reported block state ID (live state is re-read from `WorldRead`).
+    pub state_id: u32
+    /// Caller-reported canonical block hash.
+    pub block_hash: u64
+}
+
+/// Returns `marrow.service_hash("theoneprobe.api.v1")`.
+@budget(max_heap_allocs: 0)
+pub fn top_api_service_hash() -> u64 {
+    marrow.service_hash(TOP_API_SERVICE_ID)
+}
+
+/// Returns `marrow.service_hash("treechop.theoneprobe.v1")`.
+@budget(max_heap_allocs: 0)
+pub fn top_provider_service_hash() -> u64 {
+    marrow.service_hash(TOP_PROVIDER_SERVICE_ID)
+}
+
+/// Encodes the 16-byte `OP_REGISTER_PROVIDER` request for `treechop.theoneprobe.v1`.
+@budget(max_heap_allocs: 0)
+pub fn top_encode_register_req() -> [u8; 16] {
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, top_provider_service_hash())
+    wire.put_u16_le(mut req, 8u64, TOP_PROVIDER_KIND_BLOCK_INFO)
+    wire.put_u16_le(mut req, 10u64, 0u16)
+    wire.put_i32_le(mut req, 12u64, 0i32)
+    req
+}
+
+/// Encodes the 8-byte `OP_UNREGISTER_PROVIDER` request for `treechop.theoneprobe.v1`.
+@budget(max_heap_allocs: 0)
+pub fn top_encode_unregister_req() -> [u8; 8] {
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut req, 0u64, top_provider_service_hash())
+    req
+}
+
+/// Registers `treechop.theoneprobe.v1` with `theoneprobe.api.v1` if present and not yet registered.
+pub fn top_try_register(mut st: LiveState) needs { marrow.Core } {
+    if st.top_registered {
+        return
+    }
+    let api_h: u64 = top_api_service_hash()
+    if !marrow.Core.service_exists(api_h) {
+        return
+    }
+    let req: [u8; 16] = top_encode_register_req()
+    let out: [u8; 4] = [0u8; 4]
+    let n: i64 = marrow.Core.service_call(api_h, TOP_OP_REGISTER_PROVIDER, req, mut out)
+    if n == TOP_STATUS_RESP_BYTES.to_i64() && out[0u64] == TOP_STATUS_OK {
+        st.top_registered = true
+    }
+}
+
+/// Unregisters `treechop.theoneprobe.v1` from `theoneprobe.api.v1` on shutdown when registered.
+pub fn top_try_unregister(mut st: LiveState) needs { marrow.Core } {
+    if !st.top_registered {
+        return
+    }
+    st.top_registered = false
+    let api_h: u64 = top_api_service_hash()
+    if !marrow.Core.service_exists(api_h) {
+        return
+    }
+    let req: [u8; 8] = top_encode_unregister_req()
+    let out: [u8; 4] = [0u8; 4]
+    let _: i64 = marrow.Core.service_call(api_h, TOP_OP_UNREGISTER_PROVIDER, req, mut out)
+}
+
+/// Strictly decodes and validates a 64-byte `CB_BLOCK_INFO` request. Returns `.None` on any error.
+@budget(max_heap_allocs: 0)
+pub fn top_decode_block_req(req: [u8]) -> Option<TopBlockReq> {
+    if req.len() != TOP_BLOCK_REQ_BYTES {
+        return .None
+    }
+    let ver: u16 = wire.get_u16_le(req, 0u64)
+    if ver != TOP_API_VERSION {
+        return .None
+    }
+    let mode: u8 = req[2u64]
+    if mode > TOP_MODE_DEBUG {
+        return .None
+    }
+    let face: u8 = req[3u64]
+    if face > 5u8 && face != prim.FACE_NONE {
+        return .None
+    }
+    let player_id: u32 = wire.get_u32_le(req, 4u64)
+    let dim: i32 = wire.get_i32_le(req, 8u64)
+    let x: i32 = wire.get_i32_le(req, 12u64)
+    let y: i32 = wire.get_i32_le(req, 16u64)
+    let z: i32 = wire.get_i32_le(req, 20u64)
+    if x < -TOP_MAX_COORD_XZ || x > TOP_MAX_COORD_XZ
+        || z < -TOP_MAX_COORD_XZ || z > TOP_MAX_COORD_XZ
+        || y < -TOP_MAX_COORD_Y || y > TOP_MAX_COORD_Y
+    {
+        return .None
+    }
+    let state_id: u32 = wire.get_u32_le(req, 24u64)
+    let reserved: u32 = wire.get_u32_le(req, 28u64)
+    if reserved != 0u32 {
+        return .None
+    }
+    let block_hash: u64 = wire.get_u64_le(req, 32u64)
+    .Some(TopBlockReq { mode, face, player_id, dim, x, y, z, state_id, block_hash })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn top_clamp_utf8_len(raw: [u8], max_bytes: u64) -> u64 {
+    if raw.len() <= max_bytes {
+        return raw.len()
+    }
+    let end: u64 = max_bytes
+    while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+/// Encodes one or more `Text` lines under a root `Vertical` panel in TOP's `ProbeInfo` wire format.
+/// Returns an empty `Vec<u8>` when `lines` is empty or the encoded payload exceeds `TOP_MAX_REPLY_BYTES`.
+pub fn top_encode_text_lines(lines: [str]) -> Vec<u8> {
+    if lines.len() == 0u64 || lines.len() > 64u64 {
+        return Vec.new<u8>()
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(96u64)
+    w.push_u8(1u8)
+    w.push_u16_le((1u64 + lines.len()).to_u16())
+    // Node 0: root Vertical panel (required by `theoneprobe` `decode_probe_info`).
+    w.push_u8(TOP_ELEM_VERTICAL)
+    w.push_u32_le(TOP_NODE_NONE)
+    w.push_u8(0u8)
+    w.push_u32_le(0u32)
+    w.push_u8(TOP_ALIGN_TOP_LEFT)
+    w.push_i32_le(TOP_VERTICAL_SPACING)
+    w.push_i32_le(0i32)
+    w.push_i32_le(0i32)
+    w.push_i32_le(0i32)
+    w.push_i32_le(0i32)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw: [u8] = lines[i]
+        let n: u64 = top_clamp_utf8_len(raw, TOP_MAX_ELEMENT_STR_BYTES)
+        w.push_u8(TOP_ELEM_TEXT)
+        w.push_u32_le(0u32)
+        w.push_u16_le(n.to_u16())
+        if n > 0u64 {
+            w.push_bytes(raw[0u64..n])
+        }
+        if w.len() > TOP_MAX_REPLY_BYTES {
+            return Vec.new<u8>()
+        }
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+/// Handles one `CB_BLOCK_INFO` callback and returns encoded `ProbeInfo` bytes, or empty when hidden.
+pub fn top_handle_block_info(
+    mut st: LiveState,
+    req: [u8],
+) -> Vec<u8> needs { marrow.WorldRead, marrow.Data, marrow.Assets } {
+    let .Some(r) = top_decode_block_req(req) else {
+        return Vec.new<u8>()
+    }
+    if !st.cfg.common.enabled {
+        return Vec.new<u8>()
+    }
+    refresh_data_revision(mut st)
+
+    let settings: ChopSettings = resolve_player_settings(st, r.player_id)
+    let is_creative: bool = if r.player_id != 0u32 {
+        match marrow.WorldRead.player_vitals(r.player_id) {
+            .Some(v) => v.game_mode == marrow.GAME_MODE_CREATIVE,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    // Pass `is_sneaking = false` so sneaking to open TOP's extended view does not
+    // hide chop progress when `sneak_behavior` is `InvertChopping`.
+    if !player_wants_to_chop(st.cfg.common.enabled, is_creative, false, settings) {
+        return Vec.new<u8>()
+    }
+
+    let cur_sid: u32 = marrow.WorldRead.get_block(r.dim, r.x, r.y, r.z)
+    if cur_sid == 0u32 {
+        return Vec.new<u8>()
+    }
+    let cur_cls: BlockClass = cache_classify_state(mut st.classes, st.cfg.common, cur_sid)
+    if !cur_cls.is_choppable() {
+        return Vec.new<u8>()
+    }
+
+    let opts: DetectOptions = DetectOptions {
+        must_have_leaves: settings.trees_must_have_leaves
+        fell_leaves_strategy: st.cfg.common.fell_leaves_strategy
+        quick_proper_only: false
+        collect_leaves: false
+        incoming_chops_for_early_stop: 0i32
+    }
+    let sum: DetectSummary = run_live_detect(mut st, r.dim, bpos(r.x, r.y, r.z), opts, false)
+    let info: TreeInfoSummary = tree_info_from_summary(sum, mut st.chop_cache)
+    if !info.is_proper || info.log_count == 0u64 {
+        return Vec.new<u8>()
+    }
+
+    let tpl: str = tr("treechop.waila.x_out_of_y_chops", "%d/%d chops")
+    let progress: str = format_two_d(tpl, info.chops, info.chops_needed)
+    let line0: str = "{=i=}$progress"
+    if r.mode == TOP_MODE_EXTENDED || r.mode == TOP_MODE_DEBUG {
+        let line1: str = "{=l=}Logs: {=i=}${info.log_count}"
+        let lines: [str; 2] = [line0, line1]
+        top_encode_text_lines(lines)
+    } else {
+        let lines: [str; 1] = [line0]
+        top_encode_text_lines(lines)
+    }
+}

@@ -1,0 +1,285 @@
+namespace treechop
+
+// `marrow.SimHost` tests for the optional `theoneprobe.api.v1` block info provider.
+
+priv fn make_top_block_req(
+    mode: u8,
+    face: u8,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(TOP_BLOCK_REQ_BYTES)
+    w.push_u16_le(TOP_API_VERSION)
+    w.push_u8(mode)
+    w.push_u8(face)
+    w.push_u32_le(player_id)
+    w.push_i32_le(dim)
+    w.push_i32_le(x)
+    w.push_i32_le(y)
+    w.push_i32_le(z)
+    w.push_u32_le(state_id)
+    w.push_u32_le(0u32)
+    w.push_u64_le(0u64)
+    w.push_f64_le(x.to_f64() + 0.5f64)
+    w.push_f64_le(y.to_f64() + 0.5f64)
+    w.push_f64_le(z.to_f64() + 0.5f64)
+    w.into_vec()
+}
+
+priv fn decode_top_text_reply(raw: [u8]) -> Option<Vec<str>> {
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(present) = r.read_u8() else { return .None }
+    if present != 1u8 { return .None }
+    let .Some(cnt_u16) = r.read_u16_le() else { return .None }
+    let cnt: u64 = cnt_u16.to_u64()
+    if cnt < 2u64 { return .None }
+    // Root Vertical node: kind(1) + parent(4) + has_border(1) + color(4) + align(1) + 5*i32(20).
+    let .Some(rk) = r.read_u8() else { return .None }
+    let .Some(rp) = r.read_u32_le() else { return .None }
+    let .Some(hb) = r.read_u8() else { return .None }
+    let .Some(bc) = r.read_u32_le() else { return .None }
+    let .Some(al) = r.read_u8() else { return .None }
+    let .Some(sp) = r.read_i32_le() else { return .None }
+    let .Some(pt) = r.read_i32_le() else { return .None }
+    let .Some(pb) = r.read_i32_le() else { return .None }
+    let .Some(pl) = r.read_i32_le() else { return .None }
+    let .Some(pr) = r.read_i32_le() else { return .None }
+    if rk != 0u8 || rp != 0xFFFF_FFFFu32 || hb != 0u8 || bc != 0u32 || al != 0u8
+        || sp != 2i32 || pt != 0i32 || pb != 0i32 || pl != 0i32 || pr != 0i32
+    {
+        return .None
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(cnt - 1u64)
+    let i: u64 = 1u64
+    while i < cnt {
+        let .Some(k) = r.read_u8() else { return .None }
+        let .Some(p) = r.read_u32_le() else { return .None }
+        let .Some(ln) = r.read_u16_le() else { return .None }
+        if k != 2u8 || p != 0u32 || ln.to_u64() > TOP_MAX_ELEMENT_STR_BYTES { return .None }
+        let .Some(bytes) = r.take(ln.to_u64()) else { return .None }
+        let .Some(s) = (try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }) else {
+            return .None
+        }
+        out.push(move s)
+        i += 1u64
+    }
+    if r.remaining() != 0u64 { return .None }
+    .Some(move out)
+}
+
+test "top_provider_absent_is_clean_noop" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_treechop_sim(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let assert .Some(lease) = claim_state()
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].top_registered
+        marrow.state_release<StateAnchor>(move lease)
+        on_shutdown()
+    }
+    let calls: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.service_bus.calls.len()
+    })
+    assert calls == 0u64
+}
+
+test "top_provider_registers_exact_bytes_and_retries_on_world_load" {
+    let api_h: u64 = top_api_service_hash()
+    let prov_h: u64 = top_provider_service_hash()
+    let ok_reg: [u8; 4] = [TOP_STATUS_OK, 0u8, 1u8, 0u8]
+    let ok_unreg: [u8; 4] = [TOP_STATUS_OK, 0u8, 0u8, 0u8]
+
+    // Case 1: present at `on_init`, no duplicate call on `on_world_load`, unregisters on `on_shutdown`.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_treechop_sim(sim)
+    marrow.sim_register_service_reply(sim, api_h, TOP_OP_REGISTER_PROVIDER, ok_reg)
+    marrow.sim_register_service_reply(sim, api_h, TOP_OP_UNREGISTER_PROVIDER, ok_unreg)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        let assert .Some(lease) = claim_state()
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].top_registered
+        marrow.state_release<StateAnchor>(move lease)
+        on_shutdown()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.service_bus.calls.len() == 2u64
+        let c0: marrow.SimServiceCallRecord = st.service_bus.calls[0u64]
+        assert !c0.is_emit && c0.hash == api_h && c0.op == TOP_OP_REGISTER_PROVIDER
+        assert c0.req.len() == TOP_REGISTER_REQ_BYTES
+        let r0: [u8] = c0.req.view_of()
+        assert wire.get_u64_le(r0, 0u64) == prov_h
+        assert wire.get_u16_le(r0, 8u64) == TOP_PROVIDER_KIND_BLOCK_INFO
+        assert wire.get_u16_le(r0, 10u64) == 0u16
+        assert wire.get_i32_le(r0, 12u64) == 0i32
+
+        let c1: marrow.SimServiceCallRecord = st.service_bus.calls[1u64]
+        assert !c1.is_emit && c1.hash == api_h && c1.op == TOP_OP_UNREGISTER_PROVIDER
+        assert c1.req.len() == TOP_UNREGISTER_REQ_BYTES
+        assert wire.get_u64_le(c1.req.view_of(), 0u64) == prov_h
+    })
+
+    // Case 2: absent at `on_init`, becomes available before `on_world_load`.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    setup_treechop_sim(sim2)
+    provide { marrow.SimHost(sim2) } {
+        on_init()
+        marrow.sim_register_service_reply(sim2, api_h, TOP_OP_REGISTER_PROVIDER, ok_reg)
+        on_world_load()
+        let assert .Some(lease) = claim_state()
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].top_registered
+        marrow.state_release<StateAnchor>(move lease)
+        on_shutdown()
+    }
+}
+
+test "top_cb_block_info_tree_chopped_extended_settings_and_nontree" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_treechop_sim(sim)
+    add_player(sim, 1u32, marrow.GAME_MODE_SURVIVAL)
+    add_player(sim, 2u32, marrow.GAME_MODE_CREATIVE)
+    let prov_h: u64 = top_provider_service_hash()
+    let caps: u64 = marrow.CALLER_CAP_CORE | marrow.CALLER_CAP_WORLD_READ
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        plant_tree(4i32, 64i32, 4i32, 5i32, ST_OAK_LOG)
+        // Leafless 2-log pillar at (8, 64, 4).
+        marrow.WorldWrite.set_block(0i32, 8i32, 64i32, 4i32, ST_OAK_LOG)
+        marrow.WorldWrite.set_block(0i32, 8i32, 65i32, 4i32, ST_OAK_LOG)
+
+        let expected_needed: i32 = {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let n: i32 = num_chops_to_fell(mut sl[0u64].chop_cache, 5.0f64)
+            marrow.state_release<StateAnchor>(move lease)
+            n
+        }
+
+        // Normal mode on unchopped tree.
+        let req_norm: Vec<u8> = make_top_block_req(TOP_MODE_NORMAL, 2u8, 1u32, 0i32, 4i32, 64i32, 4i32, ST_OAK_LOG)
+        let rep_norm: Vec<u8> = on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_norm.view_of())
+        let assert .Some(lines_norm) = decode_top_text_reply(rep_norm.view_of())
+        assert lines_norm.len() == 1u64
+        assert lines_norm[0u64] == "{=i=}0/$expected_needed chops"
+
+        // Extended mode includes log count.
+        let req_ext: Vec<u8> = make_top_block_req(TOP_MODE_EXTENDED, 2u8, 1u32, 0i32, 4i32, 64i32, 4i32, ST_OAK_LOG)
+        let rep_ext: Vec<u8> = on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_ext.view_of())
+        let assert .Some(lines_ext) = decode_top_text_reply(rep_ext.view_of())
+        assert lines_ext.len() == 2u64
+        assert lines_ext[0u64] == "{=i=}0/$expected_needed chops"
+        assert lines_ext[1u64] == "{=l=}Logs: {=i=}5"
+
+        // Chop once so (4, 64, 4) becomes `treechop:chopped_log` with 1 chop.
+        let axe: u64 = marrow.channel_hash("minecraft:iron_axe")
+        assert fire_break(sim, 1u32, 4i32, 64i32, 4i32, axe, 0u32)
+        let cl_sid: u32 = marrow.WorldRead.get_block(0i32, 4i32, 64i32, 4i32)
+        let req_cl: Vec<u8> = make_top_block_req(TOP_MODE_NORMAL, 2u8, 1u32, 0i32, 4i32, 64i32, 4i32, cl_sid)
+        let rep_cl: Vec<u8> = on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_cl.view_of())
+        let assert .Some(lines_cl) = decode_top_text_reply(rep_cl.view_of())
+        assert lines_cl.len() == 1u64
+        assert lines_cl[0u64] == "{=i=}1/$expected_needed chops"
+
+        // Non-tree block (dirt) and air return empty.
+        let req_dirt: Vec<u8> = make_top_block_req(TOP_MODE_NORMAL, 1u8, 1u32, 0i32, 4i32, 63i32, 4i32, ST_DIRT)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_dirt.view_of()).is_empty()
+        let req_air: Vec<u8> = make_top_block_req(TOP_MODE_NORMAL, 1u8, 1u32, 0i32, 0i32, 80i32, 0i32, 0u32)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_air.view_of()).is_empty()
+
+        // Creative player with default `chop_in_creative_mode = false` gets empty reply.
+        let req_cr: Vec<u8> = make_top_block_req(TOP_MODE_NORMAL, 2u8, 2u32, 0i32, 4i32, 64i32, 4i32, cl_sid)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_cr.view_of()).is_empty()
+
+        // Leafless pillar is hidden when `trees_must_have_leaves = true`, shown when `false`.
+        let req_bare: Vec<u8> = make_top_block_req(TOP_MODE_NORMAL, 2u8, 1u32, 0i32, 8i32, 64i32, 4i32, ST_OAK_LOG)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_bare.view_of()).is_empty()
+
+        let uuid1: Uuid128 = resolve_player_uuid(1u32)
+        {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let defs: ChopSettings = default_settings_for_permissions(sl[0u64].cfg.common.permissions)
+            let assert .Some(pi) = store_ensure_player(mut sl[0u64].store, uuid1, defs)
+            sl[0u64].store.players[pi].data.settings.trees_must_have_leaves = false
+            marrow.state_release<StateAnchor>(move lease)
+        }
+        assert !on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_bare.view_of()).is_empty()
+
+        // Player with `chopping_enabled = false` gets empty reply.
+        {
+            let assert .Some(lease) = claim_state()
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let assert .Some(pi) = store_find_player(sl[0u64].store, uuid1)
+            sl[0u64].store.players[pi].data.settings.chopping_enabled = false
+            marrow.state_release<StateAnchor>(move lease)
+        }
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, req_cl.view_of()).is_empty()
+
+        on_shutdown()
+    }
+}
+
+test "top_cb_block_info_rejects_malformed_and_unauthorized" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    setup_treechop_sim(sim)
+    add_player(sim, 1u32, marrow.GAME_MODE_SURVIVAL)
+    let prov_h: u64 = top_provider_service_hash()
+    let caps: u64 = marrow.CALLER_CAP_CORE | marrow.CALLER_CAP_WORLD_READ
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        plant_tree(4i32, 64i32, 4i32, 4i32, ST_OAK_LOG)
+        let good: Vec<u8> = make_top_block_req(TOP_MODE_NORMAL, 2u8, 1u32, 0i32, 4i32, 64i32, 4i32, ST_OAK_LOG)
+        assert !on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, good.view_of()).is_empty()
+
+        // Missing WorldRead caller cap, wrong service hash, wrong op.
+        assert on_service_call(7u32, marrow.CALLER_CAP_CORE, prov_h, TOP_CB_BLOCK_INFO, good.view_of()).is_empty()
+        assert on_service_call(7u32, caps, prov_h ^ 1u64, TOP_CB_BLOCK_INFO, good.view_of()).is_empty()
+        assert on_service_call(7u32, caps, prov_h, 999u16, good.view_of()).is_empty()
+
+        // Empty, short, and overlong payloads.
+        let empty: [u8; 0] = []
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, empty).is_empty()
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, good.view_of()[0u64..63u64]).is_empty()
+        let long_req: Vec<u8> = Vec.filled<u8>(65u64, 0u8)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, long_req.view_of()).is_empty()
+
+        // Bad version, mode, face, reserved, and out-of-range coordinates.
+        let bad_ver: Vec<u8> = good.clone()
+        wire.put_u16_le(mut bad_ver.view_of_mut(), 0u64, 2u16)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, bad_ver.view_of()).is_empty()
+
+        let bad_mode: Vec<u8> = good.clone()
+        bad_mode[2u64] = 3u8
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, bad_mode.view_of()).is_empty()
+
+        let bad_face: Vec<u8> = good.clone()
+        bad_face[3u64] = 6u8
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, bad_face.view_of()).is_empty()
+
+        let bad_res: Vec<u8> = good.clone()
+        wire.put_u32_le(mut bad_res.view_of_mut(), 28u64, 1u32)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, bad_res.view_of()).is_empty()
+
+        let bad_y: Vec<u8> = good.clone()
+        wire.put_i32_le(mut bad_y.view_of_mut(), 16u64, 5000i32)
+        assert on_service_call(7u32, caps, prov_h, TOP_CB_BLOCK_INFO, bad_y.view_of()).is_empty()
+
+        on_shutdown()
+    }
+}
